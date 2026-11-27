@@ -376,7 +376,9 @@ class ModuleBypassAdapter:
 
     def validate_batch(self, batch, config):
         """Check declared context budgets for tokens or sequence-shaped hidden states."""
-        _valid_token_mask(batch)
+        mask = _valid_token_mask(batch)
+        if mask is not None and (not mask.ndim or mask.shape[0] != self.batch_size(batch)):
+            raise ValueError("Bypass loss mask must match the original batch's sample dimension")
         values = (
             next(
                 (
