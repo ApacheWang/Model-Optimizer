@@ -129,15 +129,10 @@ def _tp_output_layouts(model, plan):
     for path, name in plan.items():
         if path not in modules:
             continue
+        if name not in ALL_PARALLEL_STYLES:
+            raise ValueError(f"Unregistered native TP style {name!r}.")
         style = ALL_PARALLEL_STYLES[name]
-        if name in (
-            "colwise",
-            "colwise_rep",
-            "colwise_gather_output",
-            "rowwise",
-            "rowwise_rep",
-            "rowwise_split_input",
-        ):
+        if isinstance(getattr(style, "output_layouts", None), (Replicate, Shard)):
             layout = style.output_layouts
         elif name == "packed_colwise":
             layout = Shard(-1)
@@ -156,14 +151,13 @@ def _tp_output_layouts(model, plan):
     return outputs
 
 
-def validate_hf_tensor_parallelism(model, mesh, plan=None):
+def validate_hf_tensor_parallelism(model, mesh, plan=None, *, rules=None):
     """Validate resolved HF physical ownership before packed staging or native hooks."""
     from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
     modules = dict(model.named_modules(remove_duplicate=False))
-    expanded = plan is None
-    rules = None
-    if expanded:
+    expanded = plan is None or rules is not None
+    if plan is None:
         rules = model.tp_plan
         config = getattr(model.config, "distributed_config", None)
         override = getattr(config, "tp_plan", None)
@@ -176,6 +170,10 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                 if not model._expand_parallel_plan({rule: override[rule]}):
                     raise ValueError(f"Unknown TP override {rule!r}")
         plan = model._expand_parallel_plan(rules)
+    for style in plan.values():
+        if style not in ALL_PARALLEL_STYLES:
+            raise ValueError(f"Unregistered native TP style {style!r}.")
+
     parameters = dict(model.named_parameters(remove_duplicate=False))
     aliases, placed_inputs = {}, set()
     for full, style in plan.items():

@@ -719,7 +719,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 document, error = None, None
                 try:
                     document = (
-                        documents[index] if index < len(documents) else empty_document_batch(batch)
+                        documents[index]
+                        if index < len(documents)
+                        else empty_document_batch(documents[0] if documents else batch)
                     )
                 except Exception as exc:
                     if self.context is None or self.context.device_mesh.size() == 1:
