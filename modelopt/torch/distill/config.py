@@ -165,6 +165,6 @@ class BypassConfig(ModeloptBaseConfig):
     micro_batch_size: int = ModeloptField(default=1, gt=0)
     sequence_length: int = ModeloptField(default=32768, gt=0)
     max_grad_norm: float = ModeloptField(default=1.0, gt=0, allow_inf_nan=False)
-    seed: int = ModeloptField(default=42, ge=0)
+    seed: int = ModeloptField(default=42, ge=0, le=2**64 - 1)
     modules: list[str] | None = ModeloptField(default=None)
     layer_indices: list[int] | None = ModeloptField(default=None)

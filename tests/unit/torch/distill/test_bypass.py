@@ -58,6 +58,43 @@ def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_nam
     assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
 
 
+def test_replay_snapshot_keeps_repeated_tensor_arguments_coupled():
+    class Coupled(torch.nn.Module):
+        def forward(self, left, *, right):
+            left.add_(1)
+            return right * 3
+
+    inputs = torch.ones(2, 3)
+    args, kwargs = ModuleBypassAdapter().snapshot_inputs((inputs,), {"right": inputs})
+    model = Coupled()
+    expected = model(inputs, right=inputs)
+    actual = model(*args, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_bypass_seed_rejects_values_above_torch_generator_range():
+    assert BypassConfig(seed=2**64 - 1).seed == 2**64 - 1
+    with pytest.raises(ValueError):
+        BypassConfig(seed=2**64)
+
+
+def test_positional_only_cache_override_preserves_omitted_keyword_defaults():
+    class CacheAware(torch.nn.Module):
+        def forward(self, inputs, use_cache=True, /, *, marker=None):
+            assert use_cache is False
+            return inputs + 1
+
+    inputs = torch.ones(1, 2)
+    model = CacheAware()
+
+    def observe(module, args, kwargs):
+        assert not kwargs, "An omitted keyword default was made explicit"
+
+    with model.register_forward_pre_hook(observe, with_kwargs=True):
+        actual = ModuleBypassAdapter().forward_teacher(model, (inputs,), {})
+    torch.testing.assert_close(actual, inputs + 1)
+
+
 @pytest.mark.parametrize("chunk_elements", [1 << 16, 1 << 24])
 def test_masked_mse_keeps_narrow_saved_activations_and_fp32_vjp(monkeypatch, chunk_elements):
     monkeypatch.setitem(_MSE_CHUNK_ELEMENTS, "cpu", chunk_elements)
