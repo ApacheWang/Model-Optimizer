@@ -56,6 +56,8 @@ class CaptureRecord:
     valid_mask: torch.Tensor | None = None
     output_selector: tuple[str | int, ...] = ()
     replay_state: Any = None
+    token_shape: tuple[int, ...] | None = None
+    tp_ownership: tuple | None = None
 
 
 def select_output(output, selector=()):
@@ -403,6 +405,8 @@ class ModuleBypassAdapter:
             )
             else None
         )
+        if mask is not None and length is not None and mask.ndim >= 2 and mask.shape[1] != length:
+            raise ValueError("Bypass loss mask must match the input token dimensions")
         if length is not None and length != config.sequence_length:
             raise ValueError("Training input length must match Bypass sequence_length")
         if self.batch_size(batch) < 1:
@@ -517,6 +521,9 @@ class ModuleBypassAdapter:
                 args, kwargs = batch if isinstance(batch, tuple) else (batch,), {}
             with torch.no_grad():
                 self.forward_teacher(teacher, args, kwargs)
+            finish = getattr(consume, "finish_forward", None)
+            if finish is not None:
+                finish()
         finally:
             for handle in handles:
                 handle.remove()

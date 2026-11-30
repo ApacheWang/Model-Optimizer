@@ -50,7 +50,21 @@ def _wrap_parent(parent, children):
 
         @wraps(inner)
         def forward(*args, _inner=inner, _child=child, **kwargs):
-            return getattr(_child, _CALL_METHOD)(_inner, *args, **kwargs)
+            failure = None
+
+            def call(*args, **kwargs):
+                nonlocal failure
+                try:
+                    return _inner(*args, **kwargs)
+                except BaseException as exc:
+                    # Let FSDP run its post-forward lifecycle before propagating the failure.
+                    failure = exc
+                    return None
+
+            result = getattr(_child, _CALL_METHOD)(call, *args, **kwargs)
+            if failure is not None:
+                raise failure
+            return result
 
     parent.forward = forward
     setattr(parent, _BINDINGS, signature)

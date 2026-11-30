@@ -801,6 +801,18 @@ def _functional_child_worker(rank, size, route):
         reference = copy.deepcopy(parent)
         inputs = torch.randn(2, 4, 6)
         fully_shard(parent.conv1d, mesh=mesh, reshard_after_forward=True)
+    if not native:
+        from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+        adapter = TransformersBypassAdapter(mesh)
+        adapter.parallelize(model)
+        adapter.adopt(model)
+        with (
+            patch.object(F, "conv1d", side_effect=RuntimeError("parent failed")),
+            pytest.raises(RuntimeError, match="parent failed"),
+        ):
+            parent(inputs)
+        assert isinstance(parent.conv1d.weight, DTensor)
     expected_shape = tuple(reference.conv1d.weight.shape)
     if route == "native-adopted":
         assert parent.__dict__.get("forward") is not original_forward
@@ -993,16 +1005,18 @@ def _unequal_documents_worker(rank, size, padding_failure=False):
             assert len(set(errors)) == 1 and not teacher.seen
             return
         if padding_failure:
-            original_zeros = torch.zeros_like
+            from modelopt.torch.distill.plugins.transformers import bypass as hf_bypass
 
-            def fail_padding(value, *args, **kwargs):
-                if rank == 1 and value.shape == (1, 4) and value.dtype == tokens.dtype:
+            pad_document = hf_bypass.empty_document_batch
+
+            def fail_padding(document):
+                if rank == 1:
                     raise torch.OutOfMemoryError("Simulated padded document allocation failure")
-                return original_zeros(value, *args, **kwargs)
+                return pad_document(document)
 
             with (
                 bounded_collectives(10),
-                patch.object(torch, "zeros_like", fail_padding),
+                patch.object(hf_bypass, "empty_document_batch", fail_padding),
                 pytest.raises(ValueError, match="padded document allocation") as refusal,
             ):
                 adapter.teacher_microbatch(teacher, units, local, lambda *_: None)
@@ -1196,6 +1210,134 @@ def test_distributed_bypass_matches_unique_batch(bypass_cpu_workers, axis, unequ
     bypass_cpu_workers.run(_unique_batch_worker, axis, unequal)
 
 
+def _boundary_agreement_worker(rank, size, case):
+    if case == "tp_layout":
+        mesh = _runtime_mesh("tp")
+        reverse = DeviceMesh("cpu", torch.arange(size).flip(0), mesh_dim_names=("tp",))
+        runtime = DistributedBypassRuntime(torch_mesh_context(mesh), mtd.BypassConfig())
+        target = DTensor.from_local(torch.ones(2, 2), mesh, [Shard(-1)])
+        output = DTensor.from_local(torch.ones(2, 2), reverse, [Shard(1)])
+        unit = BypassUnit("boundary", "boundary", "boundary")
+        record = runtime.record(unit, CaptureRecord((output,), {}, target))
+        with pytest.raises(ValueError, match="TP student boundary ownership"):
+            runtime.replay(torch.nn.Identity(), record, ModuleBypassAdapter(), False)
+        return
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.left, self.right = torch.nn.Identity(), torch.nn.Identity()
+
+        def forward(self, x):
+            if case == "skip" and rank:
+                return self.left(x)
+            if case == "order" and rank:
+                return self.left(self.right(x))
+            return self.right(self.left(x))
+
+    model = Model()
+    teacher = copy.deepcopy(model)
+    config = mtd.BypassConfig(global_batch_size=size, sequence_length=4)
+    runtime = DistributedBypassRuntime(torch_mesh_context(_runtime_mesh("dp")), config)
+    units = [BypassUnit(name, name, name) for name in ("left", "right")]
+    runner = _BypassRunner(model, teacher, units, None, config, ModuleBypassAdapter(), runtime)
+    with bounded_collectives(10), pytest.raises(ValueError, match="boundary execution order"):
+        runner._measure([torch.ones(1, 4, 2)], training=False)
+
+
+@pytest.mark.parametrize("case", ["skip", "order", "tp_layout"])
+def test_streaming_boundary_ownership_and_order(bypass_cpu_workers, case):
+    bypass_cpu_workers.run(_boundary_agreement_worker, case)
+
+
+def _rank_preflight_worker(rank, size, failure):
+    class Student(torch.nn.Module):
+        @property
+        def config(self):
+            if rank and failure == "dispatch":
+                raise RuntimeError("injected dispatch failure")
+
+    mesh = _runtime_mesh("dp")
+    student = Student()
+    student.mlp = torch.nn.Linear(1, 1)
+    recipe = {"num_steps": -1 if failure == "config" and rank else 0, "modules": ["mlp"]}
+    with bounded_collectives(10), pytest.raises(ValueError) as refusal:
+        mtd.bypass(student, torch.nn.Module(), [], recipe, device_mesh=mesh)
+    assert ("num_steps" if failure == "config" else "injected dispatch failure") in str(
+        refusal.value
+    )
+
+
+@pytest.mark.parametrize("failure", ["config", "dispatch"])
+def test_distributed_public_dispatch_agrees_before_adoption(bypass_cpu_workers, failure):
+    bypass_cpu_workers.run(_rank_preflight_worker, failure)
+
+
+def test_mask_and_mrope_preflight_validate_token_axes():
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    config = mtd.BypassConfig(sequence_length=4)
+    with pytest.raises(ValueError, match="token"):
+        ModuleBypassAdapter().validate_batch(
+            {
+                "hidden_states": torch.zeros(2, 4, 3),
+                "valid_mask": torch.ones(2, 3, dtype=torch.bool),
+            },
+            config,
+        )
+    with pytest.raises(ValueError, match="mRoPE"):
+        TransformersBypassAdapter().validate_batch(
+            {"input_ids": torch.ones(2, 4, dtype=torch.long), "position_ids": torch.zeros(3, 2, 3)},
+            config,
+        )
+
+
+def _nested_writer_read_worker(rank, size):
+    from modelopt.torch.quantization.utils import enable_weight_access_and_writeback
+
+    mesh = _runtime_mesh("fsdp")
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    fully_shard(model[1], mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    with torch.no_grad(), enable_weight_access_and_writeback(model[1], model):
+        staged = model[1].weight
+        staged.fill_(3)
+        with (
+            pytest.raises(ValueError, match="overlaps an active writable"),
+            enable_weight_access_and_writeback(model, model, writeback=False),
+        ):
+            pytest.fail("A composite reader replaced the active writer")
+        assert model[1].weight is staged
+        staged.add_(2)
+    torch.testing.assert_close(model[1].weight.full_tensor(), torch.full((4, 4), 5.0))
+
+
+def test_composite_reader_preserves_active_writer(bypass_cpu_workers):
+    bypass_cpu_workers.run(_nested_writer_read_worker)
+
+
+def _flat_expert_mask_worker(rank, size):
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    mesh = _runtime_mesh("cp")
+    adapter = TransformersBypassAdapter()
+    adapter.student = torch.nn.Module()
+    config = mtd.BypassConfig(sequence_length=4)
+    runtime = DistributedBypassRuntime(torch_mesh_context(mesh), config)
+    unit = BypassUnit("mlp", "mlp", "mlp")
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    mask[0, 1] = False
+    record = adapter.capture(unit, (), {}, torch.ones(8, 3), {"valid_mask": mask})
+    actual = runtime.record(unit, record).valid_mask
+    expected = torch.zeros_like(mask)
+    expected[:, rank * 2 : rank * 2 + 2] = mask[:, rank * 2 : rank * 2 + 2]
+    torch.testing.assert_close(actual, expected.flatten())
+
+
+def test_replicated_cp_flat_expert_validity(bypass_cpu_workers):
+    bypass_cpu_workers.run(_flat_expert_mask_worker)
+
+
 def _validation_refusal_worker(rank, size, problem):
 
     group = dist.new_group(timeout=timedelta(seconds=10))
@@ -1279,9 +1421,20 @@ def _validation_refusal_worker(rank, size, problem):
             else:
                 yield batch
 
+    if problem == "policy" and rank:
+
+        def fail_policy(*args, **kwargs):
+            raise ValueError("injected rank-local preparation failure")
+    else:
+        fail_policy = IQRepairPolicy.prepare_plan
+
     validation = None if problem == "presence" and rank == 1 else Validation()
     try:
-        with bounded_collectives(seconds=10), pytest.raises(ValueError) as refusal:
+        with (
+            patch.object(IQRepairPolicy, "prepare_plan", fail_policy),
+            bounded_collectives(seconds=10),
+            pytest.raises(ValueError) as refusal,
+        ):
             mtd.bypass(
                 student,
                 teacher,
@@ -1290,6 +1443,8 @@ def _validation_refusal_worker(rank, size, problem):
                 validation_dataloader=validation,
                 device_mesh=mesh,
             )
+        if problem == "policy":
+            assert "injected rank-local preparation failure" in str(refusal.value)
         if problem == "train_advance":
             assert "injected training reader failure" in str(refusal.value)
         if problem in ("train_mask", "validation_mask"):
@@ -1319,6 +1474,7 @@ def _validation_refusal_worker(rank, size, problem):
         "advance",
         "microbatches",
         "train_advance",
+        "policy",
         "resolve",
         "global_batch",
         "finalization_format",

@@ -17,7 +17,9 @@
 
 import logging
 import random
+from collections.abc import Callable
 from functools import partial
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -37,6 +39,14 @@ from ._bypass_optimizer import Lion, learning_rate
 
 _LOG = logging.getLogger(__name__)
 _OPTIMIZERS = {"lion": Lion}
+
+
+class _DistributedCapture(NamedTuple):
+    consume: Callable
+    finish_forward: Callable
+
+    def __call__(self, unit, record):
+        self.consume(unit, record)
 
 
 class _BypassRunner:
@@ -136,6 +146,12 @@ class _BypassRunner:
 
     def _measure(self, batches, training):
         statistics = {}
+        positions = {unit.name: index for index, unit in enumerate(self.units)}
+
+        def agree_boundary(position):
+            high, low = self.runtime.max_values([position, -position])
+            if high != -low:
+                raise ValueError("Bypass teacher boundary execution order differs across ranks")
 
         def consume(unit, record):
             with torch.enable_grad() if training else torch.no_grad():
@@ -144,6 +160,7 @@ class _BypassRunner:
                 else:
                     # PR8's Transformers _document_teacher sets this only inside
                     # CPSequenceLayout.attention(); this slice uses replicated CP replay.
+                    agree_boundary(positions[unit.name])
                     record = self.runtime.record(
                         unit, record, native_context=getattr(self.adapter, "_native_context", False)
                     )
@@ -159,9 +176,15 @@ class _BypassRunner:
                     statistics[unit.name][0].add_(error.detach())
                     statistics[unit.name][1].add_(count)
 
+        # A rank that executed fewer boundaries participates in the same vote at forward end.
+        capture = (
+            _DistributedCapture(consume, partial(agree_boundary, -1))
+            if self.runtime is not None
+            else consume
+        )
         for batch in batches if training else self._validation_batches(batches):
             for microbatch in self.adapter.microbatches(batch, self.config.micro_batch_size):
-                self.adapter.teacher_microbatch(self.teacher, self.units, microbatch, consume)
+                self.adapter.teacher_microbatch(self.teacher, self.units, microbatch, capture)
         if self.runtime is not None:
             return self.runtime.reduce_statistics(statistics, self.modules)
         if set(statistics) != set(self.modules):

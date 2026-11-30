@@ -104,26 +104,51 @@ def bypass(
         fields and hooks are removed unless owner restoration fails; caller modes
         and teacher gradient flags are restored on every exit.
     """
-    config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
     if (
         torch.distributed.is_initialized()
         and torch.distributed.get_world_size() > 1
         and device_mesh is None
     ):
         raise ValueError("Distributed Bypass requires the caller's actual device_mesh")
-    adapter: ModuleBypassAdapter
-    if getattr(getattr(student, "config", None), "model_type", None):
-        from .plugins.transformers import TransformersBypassAdapter
+    context = None
+    if device_mesh is not None:
+        if callable(getattr(device_mesh, "get_mesh", None)):
+            from .plugins.transformers.parallel import native_mesh_context
 
-        adapter = TransformersBypassAdapter(device_mesh)
-        adapter.adopt(student)
-    else:
-        adapter = ModuleBypassAdapter()
-        if device_mesh is not None:
+            context = native_mesh_context(device_mesh)
+        else:
             from ._bypass_parallel import torch_mesh_context
 
-            adapter.context = torch_mesh_context(device_mesh)
-    context = getattr(adapter, "context", None)
+            context = torch_mesh_context(device_mesh)
+    adapter: ModuleBypassAdapter
+    error, hf_adapter = None, False
+    try:
+        config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
+        hf_adapter = bool(getattr(getattr(student, "config", None), "model_type", None))
+        if hf_adapter:
+            from .plugins.transformers import TransformersBypassAdapter
+
+            adapter = TransformersBypassAdapter()
+            adapter.device_mesh = device_mesh
+        else:
+            adapter = ModuleBypassAdapter()
+        adapter.context = context
+    except Exception as exc:
+        if context is None:
+            raise
+        error = f"{type(exc).__name__}: {exc}"
+    if context is not None:
+        from ._bypass_parallel import _all_rank_values
+
+        choices = _all_rank_values(context, (error, hf_adapter))
+        errors = sorted({message for message, _ in choices if message})
+        if errors:
+            raise ValueError("; ".join(errors))
+        if any(choice != hf_adapter for _, choice in choices):
+            raise ValueError("Bypass adapter selection must agree across model ranks")
+    if hf_adapter:
+        assert isinstance(adapter, TransformersBypassAdapter)
+        adapter.adopt(student)
     runtime = None
     error = None
     try:

@@ -157,8 +157,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             outputs = _tp_output_layouts(model, plan)
         # Runtime-only facts describe the applied plan, never subsequently edited rules.
         self.context.parallel_metadata[id(model)] = {**metadata, "tp_outputs": outputs}
-        if self.context.mesh_manager is None:
-            model._modelopt_bypass_tp_outputs = outputs
+        model._modelopt_bypass_tp_outputs = outputs
 
     def parallelize(self, model, *, initialize=None):
         """Stage native fields before caller-owned HF TP/EP/FSDP, or validate adoption."""
@@ -217,6 +216,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             self.context.parallel_metadata[id(model)] = model._modelopt_bypass_torch_metadata
         model._modelopt_bypass_torch_mesh = self.device_mesh
         self._remember_tp_outputs(model, tp_plan)
+        from .functional_fsdp import install_functional_fsdp_calls
+
+        install_functional_fsdp_calls(model)
         return model
 
     def adopt(self, model):
@@ -236,6 +238,10 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         _synchronize_validation(self.context, error)
         if self.context.mesh_manager is not None:
             self.parallelize(model)
+        else:
+            from .functional_fsdp import install_functional_fsdp_calls
+
+            install_functional_fsdp_calls(model)
 
     def _provider(self, model):
         spec = _model_spec(model)
@@ -451,6 +457,13 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             raise ValueError("Transformers Bypass requires dict batches")
         self._validate_text_batch(batch)
         super().validate_batch(self._batch_with_validity(batch), config)
+        positions = batch.get("position_ids")
+        if isinstance(positions, torch.Tensor) and positions.ndim == 3:
+            inputs = batch.get("input_ids")
+            if inputs is None:
+                inputs = batch.get("inputs_embeds")
+            if not isinstance(inputs, torch.Tensor) or positions.shape[1:] != inputs.shape[:2]:
+                raise ValueError("mRoPE positions must have [axes,batch,sequence] shape")
 
     def microbatches(self, batch, size):
         """Preserve [RoPE axes,batch,sequence] wrapper positions when slicing samples."""
@@ -485,7 +498,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         record = super().capture(unit, args, kwargs, output, batch)
         mask = record.valid_mask
         if mask is not None and record.target.ndim == 2 and record.target.shape[0] == mask.numel():
-            record = replace(record, valid_mask=mask.flatten())
+            record = replace(record, valid_mask=mask.flatten(), token_shape=tuple(mask.shape))
         return record
 
     def _validate_text_batch(self, batch):

@@ -174,7 +174,7 @@ def run(output):
     output.mkdir(parents=True, exist_ok=False)
     metadata = capture_metadata()
     (output / "metadata.json").write_text(json.dumps(metadata, indent=2))
-    scratch, junit = output.parent / "fsdp2-measurement-pytest", output / "junit.xml"
+    scratch, junit = output / "pytest", output / "junit.xml"
     env = dict(
         os.environ,
         PYTEST_ADDOPTS="",

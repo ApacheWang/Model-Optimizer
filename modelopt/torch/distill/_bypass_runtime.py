@@ -120,11 +120,16 @@ class DistributedBypassRuntime:
                 q._if_calib = flag
 
     def prepare_policy(self, plan, index, policy):
-        with enable_weight_access_and_writeback(
-            plan.units[index], self.student, self.names, writeback=False
-        ):
-            fields = policy.prepare_plan(plan, index)
-        self.register(plan.units[index], policy)
+        fields, error = None, None
+        try:
+            with enable_weight_access_and_writeback(
+                plan.units[index], self.student, self.names, writeback=False
+            ):
+                fields = policy.prepare_plan(plan, index)
+            self.register(plan.units[index], policy)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        self.synchronize_error(error)
         return fields
 
     def finalize_policy(self, unit, policy):
@@ -213,7 +218,17 @@ class DistributedBypassRuntime:
         if _size(self.context.tensor_mesh) > 1:
             # Streaming replay/backward can communicate: healthy peers must join this
             # flag before any rank rejects its placement or localizes its target/mask.
+            tp = self.context.tensor_mesh
+            if (
+                partitioned
+                and tensor_target
+                and not torch.equal(target.device_mesh["tp"].mesh, tp.mesh)
+            ):
+                error = "TP teacher boundary uses a different ordered rank mesh"
             self.synchronize_error(error)
+            record = replace(
+                record, tp_ownership=(partitioned, tuple(target.shape) if tensor_target else None)
+            )
         if isinstance(target, DTensor):
             record = replace(record, target=target.to_local())
         self.boundary_modes[unit.name] = self.boundary_modes.get(unit.name, 0) | (
@@ -230,6 +245,8 @@ class DistributedBypassRuntime:
                     mask = torch.ones(
                         record.target.shape[:-1], device=target.device, dtype=torch.bool
                     )
+                if record.token_shape is not None:
+                    mask = mask.reshape(record.token_shape)
                 if mask.ndim < 2:
                     raise ValueError("CP replay needs explicit [batch, sequence] token validity")
                 indices = torch.arange(mask.shape[-1], device=mask.device).tensor_split(cp.size())[
@@ -237,7 +254,9 @@ class DistributedBypassRuntime:
                 ]
                 owned = torch.zeros_like(mask, dtype=torch.bool)
                 owned[..., indices] = mask[..., indices]
-                record = replace(record, valid_mask=owned)
+                record = replace(
+                    record, valid_mask=owned.flatten() if record.token_shape is not None else owned
+                )
         return record
 
     def replay(self, module, record, adapter, training):
@@ -270,6 +289,27 @@ class DistributedBypassRuntime:
                     owner.forward = original
                 else:
                     delattr(owner, "forward")
+        if record.tp_ownership is not None:
+            error = None
+            if isinstance(output, DTensor):
+                tp = self.context.tensor_mesh
+                axes = output.device_mesh.mesh_dim_names or ()
+                placement = output.placements[axes.index("tp")] if "tp" in axes else Replicate()
+                partitioned, shape = record.tp_ownership
+                if (
+                    (shape is not None and tuple(output.shape) != shape)
+                    or (
+                        partitioned
+                        and (
+                            not isinstance(placement, Shard)
+                            or placement.dim % output.ndim != output.ndim - 1
+                            or not torch.equal(output.device_mesh["tp"].mesh, tp.mesh)
+                        )
+                    )
+                    or (not partitioned and not isinstance(placement, Replicate))
+                ):
+                    error = "TP student boundary ownership differs from its teacher"
+            self.synchronize_error(error)
         return output.to_local() if isinstance(output, DTensor) else output
 
     def reduce_statistics(self, statistics, names):
