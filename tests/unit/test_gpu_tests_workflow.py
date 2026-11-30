@@ -159,6 +159,7 @@ def test_focused_pytest_command_and_failure_status(measurement, tmp_path, monkey
     assert result == 7
     args, kwargs = measurement.subprocess.run.call_args
     command = args[0]
+    assert Path(command[command.index("--basetemp") + 1]).parent == tmp_path / "output"
     assert [arg for arg in command if arg.startswith("tests/")] == list(measurement.NODEIDS)
     assert all(arg not in command for arg in ("--run-manual", "--run-nightly", "--cov", "-n"))
     assert "--no-cov" in command and "--force-reruns" in command

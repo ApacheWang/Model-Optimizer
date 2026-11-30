@@ -760,6 +760,18 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
     if not writeback:
         _invalidate_pending_accelerate_rollbacks(module, strict=False)
+        if _FSDP2_ACTIVE_PARAMS:
+            groups = list(_fsdp2_param_groups(module))
+            enclosing = fully_shard.state(fsdp_module)._fsdp_param_group
+            if enclosing is not None:
+                groups.append(enclosing)
+            if any(
+                _fsdp2_owns(active, param.sharded_param)
+                for group in groups
+                for param in group.fsdp_params
+                for active in _FSDP2_ACTIVE_PARAMS
+            ):
+                raise ValueError("Composite FSDP2 read overlaps an active writable weight window")
         with ExitStack() as stack:
             seen = set()
             # A composite MoE may contain expert FSDP units on another mesh.
