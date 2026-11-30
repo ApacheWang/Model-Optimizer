@@ -376,6 +376,26 @@ def _repair_fake_quantize(quantizer, inputs):
     return quantizer._local_repair_state(inputs)
 
 
+def _describe_error(error):
+    try:
+        return f"{type(error).__name__}: {error}"
+    except BaseException:
+        # A user-defined exception cannot prevent its rank from entering the collective.
+        return "IQ repair exception with unavailable diagnostic"
+
+
+def _agree_on_error(error, synchronize_error):
+    if synchronize_error is not None:
+        try:
+            synchronize_error(None if error is None else _describe_error(error))
+        except BaseException as peer_error:
+            if error is None:
+                return peer_error
+            if peer_error is not error:
+                error.add_note(f"IQ repair failed across ranks: {_describe_error(peer_error)}")
+    return error
+
+
 class IQRepairPolicy:
     """Internal IQ adapter for one serial Bypass run over fixed logical model state.
 
@@ -568,14 +588,7 @@ class IQRepairPolicy:
         except BaseException as exc:
             error = exc
             traceback.clear_frames(exc.__traceback__)
-        if synchronize_error is not None:
-            try:
-                synchronize_error(None if error is None else f"{type(error).__name__}: {error}")
-            except BaseException as peer_error:
-                if error is None:
-                    error = peer_error
-                else:
-                    error.add_note(f"IQ publication failed across ranks: {peer_error!r}")
+        error = _agree_on_error(error, synchronize_error)
         if error is None:
             self.close()
             return
@@ -585,7 +598,7 @@ class IQRepairPolicy:
         try:
             self._restore_publication(access, synchronize_error)
         except BaseException as exc:
-            error.add_note(f"IQ publication rollback failed: {exc!r}")
+            error.add_note(f"IQ publication rollback failed: {_describe_error(exc)}")
             traceback.clear_frames(exc.__traceback__)
         states.clear()
         owner_rollback = state = None
@@ -605,15 +618,7 @@ class IQRepairPolicy:
                 traceback.clear_frames(exc.__traceback__)
         # Never expire an unfinished owner receipt by entering another access window.
         # Agree on this stage before peers can enter collective-bearing recovery access.
-        if synchronize_error is not None:
-            try:
-                synchronize_error(
-                    None
-                    if rollback_error is None
-                    else f"{type(rollback_error).__name__}: {rollback_error}"
-                )
-            except BaseException as exc:
-                rollback_error = exc
+        rollback_error = _agree_on_error(rollback_error, synchronize_error)
         if rollback_error is not None:
             traceback.clear_frames(rollback_error.__traceback__)
             raise rollback_error
@@ -634,20 +639,9 @@ class IQRepairPolicy:
                         finally:
                             del weight
             except BaseException as exc:
-                if rollback_error is None:
-                    rollback_error = exc
-                else:
-                    rollback_error.add_note(f"IQ weight restoration also failed: {exc!r}")
+                rollback_error = exc
                 traceback.clear_frames(exc.__traceback__)
-        if synchronize_error is not None:
-            try:
-                synchronize_error(
-                    None
-                    if rollback_error is None
-                    else f"{type(rollback_error).__name__}: {rollback_error}"
-                )
-            except BaseException as peer_error:
-                rollback_error = peer_error
+        rollback_error = _agree_on_error(rollback_error, synchronize_error)
         if rollback_error is not None:
             traceback.clear_frames(rollback_error.__traceback__)
             raise rollback_error

@@ -767,6 +767,64 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
     assert not hasattr(model[2].weight_quantizer, "_local_repair_state")
 
 
+@pytest.mark.parametrize("stage", ["publication", "owner", "weights"])
+def test_iq_agreement_preserves_unprintable_local_failure(stage):
+    class UnprintableError(RuntimeError):
+        def __str__(self):
+            raise ValueError("unavailable diagnostic")
+
+        __repr__ = __str__
+
+    model = nn.Linear(256, 2, bias=False)
+    mtq.quantize(model, {**_config([_iq("*weight_quantizer", "iq1_s")]), "algorithm": None})
+    policy = IQRepairPolicy()
+    policy.prepare(model)
+    failure = UnprintableError()
+    peer_error = RuntimeError("peer publication failed")
+    messages = []
+    armed = True
+
+    def agree(message):
+        messages.append(message)
+        if message is not None:
+            assert isinstance(message, str) and message
+            raise RuntimeError("rank agreement failed")
+        if len(messages) == 1 and stage != "publication":
+            raise peer_error
+
+    def undo():
+        if armed and stage == "owner":
+            raise failure
+
+    @contextmanager
+    def access(*, writeback, rollback):
+        if armed and messages and stage == "weights":
+            raise failure
+        yield undo
+        if armed and not messages and stage == "publication":
+            raise failure
+
+    with pytest.raises(RuntimeError) as observed:
+        policy.finalize_(weight_access=access, synchronize_error=agree)
+    assert observed.value is (failure if stage == "publication" else peer_error)
+    expected = {
+        "publication": [True, False, False],
+        "owner": [False, True],
+        "weights": [False, False, True],
+    }
+    assert all(message is None or (isinstance(message, str) and message) for message in messages)
+    assert [message is not None for message in messages] == expected[stage]
+    if stage != "publication":
+        # On retry the outstanding local restoration failure must survive the peer agreement.
+        with pytest.raises(UnprintableError) as retry:
+            policy.finalize_(weight_access=access, synchronize_error=agree)
+        assert retry.value is failure
+    armed = False
+    policy.finalize_(weight_access=access, synchronize_error=agree)
+    assert not policy.adapters
+    assert not hasattr(model.weight_quantizer, "_local_repair_properties")
+
+
 def test_iq_finalization_refuses_a_changed_native_format():
     model = nn.Linear(256, 2, bias=False)
     mtq.quantize(model, {**_config([_iq("weight_quantizer", "iq1_m")]), "algorithm": None})
