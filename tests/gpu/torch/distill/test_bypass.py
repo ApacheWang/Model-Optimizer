@@ -24,8 +24,8 @@ import sys
 import time
 from collections import OrderedDict
 from contextlib import ExitStack
-from unittest import mock
 from dataclasses import replace
+from unittest import mock
 
 import numpy as np
 import pytest
