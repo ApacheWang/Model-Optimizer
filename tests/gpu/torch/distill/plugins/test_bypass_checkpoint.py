@@ -125,14 +125,35 @@ def test_checkpoint_preserves_caller_identity(tmp_path, change):
         changed.load(str(tmp_path))
 
 
-def test_checkpoint_refuses_teacher_buffer_advanced_by_forward(tmp_path):
+@pytest.mark.parametrize("state_kind", ["persistent_buffer", "extra_state", "derived_cache"])
+def test_checkpoint_refuses_teacher_buffer_advanced_by_forward(tmp_path, state_kind):
     class AdvancingGain(_Gain):
+        def __init__(self):
+            super().__init__()
+            if state_kind == "persistent_buffer":
+                self._non_persistent_buffers_set.remove("gain")
+            elif state_kind == "extra_state":
+                value = self._buffers.pop("gain")
+                self.gain = value
+            self.register_buffer("derived", torch.tensor(0.0), persistent=False)
+
+        def get_extra_state(self):
+            return {"gain": self.gain.item()} if state_kind == "extra_state" else {}
+
         def forward(self, value):
-            self.gain.add_(0.125)
+            if state_kind == "derived_cache":
+                self.derived.add_(0.125)
+            else:
+                self.gain.add_(0.125)
             return super().forward(value)
 
     student, teacher, batches = bypass_problem(activation_factory=AdvancingGain)
-    with pytest.raises(ValueError, match="teacher buffers changed"):
+    context = (
+        nullcontext()
+        if state_kind == "derived_cache"
+        else pytest.raises(ValueError, match=r"teacher.*changed")
+    )
+    with context:
         mtd.bypass(
             student,
             teacher,
@@ -144,7 +165,22 @@ def test_checkpoint_refuses_teacher_buffer_advanced_by_forward(tmp_path):
                 "checkpoint_dir": str(tmp_path),
             },
         )
-    assert not (tmp_path / "latest").exists()
+    assert (tmp_path / "latest").exists() == (state_kind == "derived_cache")
+
+
+def test_checkpoint_batch_identity_preserves_keyword_order(tmp_path):
+    student, teacher, batches = bypass_problem()
+    config = mtd.BypassConfig(
+        num_steps=1, global_batch_size=2, sequence_length=3, checkpoint_dir=str(tmp_path)
+    )
+    batch = {"left": batches[0], "right": batches[0] + 1}
+    original = BypassCheckpoint(student, teacher, config, dataloader=[batch], devices=[])
+    original.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
+    changed = BypassCheckpoint(
+        student, teacher, config, dataloader=[dict(reversed(list(batch.items())))], devices=[]
+    )
+    with pytest.raises(ValueError, match="identity"):
+        changed.load(str(tmp_path))
 
 
 def test_checkpoint_save_does_not_onload_buffer_free_teacher_weights(tmp_path):
@@ -195,6 +231,9 @@ def test_checkpoint_refuses_moment_owned_by_another_optimizer(tmp_path):
     )
     _, state = checkpoint.load(str(tmp_path))
     state["optimizers"]["a"]["state"]["b"] = state["optimizers"]["b"]["state"].pop("b")
+    with torch.no_grad():
+        for value in fields.values():
+            value.add_(1)
     before = {name: value.detach().clone() for name, value in fields.items()}
     with pytest.raises(ValueError, match="unknown native field"):
         checkpoint.restore_training_state(state, fields, optimizers)
@@ -770,7 +809,7 @@ def test_bypass_resume_matches_uninterrupted(tmp_path, monkeypatch, caplog, stat
         assert "prefix_sha256" not in actual["data_position"]
         assert "next_batch_hash" not in actual["data_position"]
     else:
-        assert actual["data_position"]["next_batch_hash"] == _batch_hash(batches[4])
+        assert actual["data_position"]["next_batch_hash"] == _batch_hash(batches[4], ordered=True)
     assert all("_local_repair_state" not in name for name in resumed.state_dict())
     relocated = tmp_path / "relocated"
     shutil.copytree(final_generation, relocated)
