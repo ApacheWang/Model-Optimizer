@@ -32,8 +32,6 @@ except ImportError as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
 from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
-
 from transformers import (
     LlamaConfig,
     LlamaForCausalLM,
@@ -103,6 +101,10 @@ def test_native_cp_reuses_owners_with_live_quantizers(native_cp_models, monkeypa
 
     for model in (teacher, student):
         observe(model)
+    # Converting the attention and registering a quantizer invalidates only the student's facts.
+    adapter._cp_inputs(teacher, batch)
+    assert scans == [student]
+    scans.clear()
     for quantizer in (attention.future_activation, probability):
         for enabled in (False, True, False):
             quantizer.enable() if enabled else quantizer.disable()
