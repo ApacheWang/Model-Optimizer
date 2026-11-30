@@ -248,7 +248,6 @@ def gpu_fsdp2_measurement(session):
 
 
 @nox.session
-
 def bypass(session):
     """Qualify Bypass on stable HF 5.23 without changing the shared HF environment."""
     requirements = [
