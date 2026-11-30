@@ -777,9 +777,6 @@ python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_f
 Before calibration, the original model writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, in batches of `--kld_generation_batch_size` (64). At `--kld_score_tokens` (512) evenly spaced positions per continuation, it keeps its `--kld_top_k` (2048) most likely tokens in host memory, up to 2.5 GB at the defaults. After calibration, the score is KL(original ‖ quantized) over those tokens, averaged within each prompt and then across prompts. A lower score means the quantized model stays closer to the original. Nothing is written to disk, and the flag does not change the exported checkpoint.
 
 The default dataset is private to the NVIDIA organization on Hugging Face. Without access, pass `--kld_dataset` with any dataset whose `test` split has a chat `messages` column.
-
-At the defaults, on one GB300 with Qwen3-0.6B, the flag added about 6 minutes, 8 GB of peak host memory and 33 GB of peak GPU memory. Generation accounts for most of the time and GPU memory: `--kld_generation_batch_size 16` lowers the GPU memory and roughly doubles the time. Batched generation pads prompts differently at each batch size, so the score changes slightly with it (0.1968 at 64, 0.1997 at 16); keep it fixed when comparing models.
-
 The evaluation runs in a single process (the model may span several GPUs) on text-only models. It refuses `torchrun` launches, layerwise calibration, `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
 
 ### TensorRT-LLM Validation
