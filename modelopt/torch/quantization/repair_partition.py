@@ -318,7 +318,9 @@ def prepare_packed_weights_for_tp(model, *, synchronize=None):
             synchronize(error)
         except BaseException as agreement_error:
             if original_error is not None:
-                raise original_error from agreement_error
+                # Keep the same wire error on every rank without discarding
+                # this owner's original failure or its traceback.
+                raise agreement_error from original_error
             raise
         if original_error is not None:
             raise original_error

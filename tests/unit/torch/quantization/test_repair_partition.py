@@ -292,7 +292,8 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
             model, synchronize=refuse_peer if failure == "peer" or coordinated else None
         )
     if coordinated:
-        assert caught.value is fault
+        assert isinstance(caught.value, ValueError)
+        assert caught.value.__cause__ is fault
         assert len(agreements) == 1 and agreements[0]
     assert model[0]._use_real_quant_gemm is None
     assert "_use_real_quant_gemm" not in model[1].__dict__
