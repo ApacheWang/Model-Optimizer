@@ -27,7 +27,6 @@ from modelopt.torch.distill._bypass_capture import (
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
 
 
-
 def test_lion_conflicting_gradients_and_effective_schedule():
     parameter = torch.nn.Parameter(torch.tensor([1.0, -1.0]))
     optimizer = Lion([parameter], lr=0.001)
