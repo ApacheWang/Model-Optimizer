@@ -209,7 +209,9 @@ def test_packed_frozen_projection_staging_and_restore(format_name, inference_sta
         restored(x)
 
 
-@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, "clipped", "lsq", "learned"])
+@pytest.mark.parametrize(
+    "failure", [RuntimeError, KeyboardInterrupt, "clipped", "lsq", "learned", "peer"]
+)
 def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
 
     model = mtq.quantize(
@@ -229,7 +231,7 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         snapshots.append(
             (layer.weight, dict(q._buffers), q._fake_quant, q._rotate, q._enable_pre_quant_scale)
         )
-    if isinstance(failure, str):
+    if isinstance(failure, str) and failure != "peer":
         q = model[1].weight_quantizer
         q.enable()
         if failure == "clipped":
@@ -250,11 +252,18 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
 
     if not isinstance(failure, str):
         monkeypatch.setattr(repair_partition, "pin_native_weight", fail_second)
+
+    def refuse_peer(error):
+        assert error is None
+        raise ValueError("peer staging interrupted")
+
     with pytest.raises(
         ValueError if isinstance(failure, str) else failure,
-        match="native backward policy" if isinstance(failure, str) else "staging interrupted",
+        match="native backward policy"
+        if isinstance(failure, str) and failure != "peer"
+        else "staging interrupted",
     ):
-        prepare_packed_weights_for_tp(model)
+        prepare_packed_weights_for_tp(model, synchronize=refuse_peer if failure == "peer" else None)
     assert model[0]._use_real_quant_gemm is None
     assert "_use_real_quant_gemm" not in model[1].__dict__
     for layer, (weight, buffers, fake_quant, rotate, pre_scale) in zip(model, snapshots):
@@ -563,7 +572,7 @@ def test_native_tp_view_respects_physical_weight_ownership(
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("quantizing", [False, True])
-@pytest.mark.parametrize("style", ["colwise_output", "rowwise_input"])
+@pytest.mark.parametrize("style", ["colwise_output", "rowwise_input", "weight"])
 def test_tp_refuses_rank_local_calibration(rank, quantizing, style):
     quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=None))
     quantizer.amax = torch.tensor(8.0)
@@ -576,7 +585,11 @@ def test_tp_refuses_rank_local_calibration(rank, quantizing, style):
     quantizer.load_calib_amax()
     assert quantizer.amax.item() == (1.0 if rank == 0 else 8.0)
     view = NativeWeightPartition((4, 16), int(style == "rowwise_input"), rank, 2)
-    validate = validate_tp_output_quantizer if style == "colwise_output" else activation_partition
+    validate = {
+        "colwise_output": validate_tp_output_quantizer,
+        "rowwise_input": activation_partition,
+        "weight": validate_native_weight_partition,
+    }[style]
     with pytest.raises(ValueError, match=r"calibration.*disabled"):
         validate(quantizer, view)
     quantizer.disable_calib()
@@ -617,3 +630,65 @@ def test_rowwise_output_rotation_preserves_bias_contract(biased, rotate_back):
             validate_tp_output_quantizer(quantizer, view, has_bias=biased)
     else:
         validate_tp_output_quantizer(quantizer, view, has_bias=biased)
+
+
+def test_rowwise_prescale_and_custom_backend():
+    q = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=None))
+    view = NativeWeightPartition((8, 16), 1, 0, 2)
+    q.disable()
+    q.pre_quant_scale = torch.tensor(2.0)
+    validate_tp_output_quantizer(q, view, has_bias=False)
+    with pytest.raises(ValueError, match="after bias addition"):
+        validate_tp_output_quantizer(q, view, has_bias=True)
+    q.enable()
+    q.amax = torch.tensor(8.0)
+    q.backend = "custom"
+    with pytest.raises(ValueError, match="backend"):
+        activation_partition(q, view)
+
+
+def test_rowwise_ambiguous_or_nonlocal_reductions():
+    view = NativeWeightPartition((4, 12), 1, 0, 2)
+    q = TensorQuantizer(QuantizerAttributeConfig(axis=(-2, -1)))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q = TensorQuantizer(QuantizerAttributeConfig(axis=-1))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q._original_shape = (2, 12)
+    activation_partition(q, view)
+    q.axis = 3
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={1: 4}))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+
+
+def test_rowwise_flattened_singleton_blocks_follow_physical_indices():
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={-1: 1}))
+    q.enable_calib()
+    q(torch.arange(1.0, 7.0).reshape(3, 2))
+    q.load_calib_amax()
+    q.disable_calib()
+    view = NativeWeightPartition((3, 2), 1, 0, 2)
+    torch.testing.assert_close(activation_partition(q, view)["_amax"], q.amax[::2])
+
+
+def test_rowwise_consumed_per_channel_blocks_restore_with_shard():
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={-2: None}))
+    q.pre_quant_scale = torch.ones(8)
+    view = NativeWeightPartition((4, 8), 1, 0, 2)
+    for name, value in activation_partition(q, view).items():
+        if isinstance(value, torch.Tensor):
+            q._set_buffer(name, value)
+        else:
+            setattr(q, name, value)
+    q(torch.randn(2, 4))
+    restored = TensorQuantizer()
+    saved = q.get_modelopt_state()
+    assert saved["_axis"] == q.axis and saved["_block_sizes"] is None
+    restored.set_from_modelopt_state(saved)
+    restored.load_state_dict(q.state_dict())
+    prepared = activation_partition(restored, view)
+    torch.testing.assert_close(prepared["_pre_quant_scale"], q.pre_quant_scale)

@@ -77,7 +77,9 @@ def _model_group(context):
     mesh = context.device_mesh
     if mesh.size() == dist.get_world_size():
         return None
-    return mesh._flatten("modelopt_bypass_model").get_group()
+    if mesh.ndim == 1:
+        return mesh.get_group()
+    return mesh._flatten("modelopt_bypass_model_" + "_".join(mesh.mesh_dim_names)).get_group()
 
 
 def _all_rank_values(context, value):
@@ -115,7 +117,12 @@ def _share_tp_quantizer_fields(quantizer, view, fields, aliases, *, partitioned_
             if partitioned_fields is not None
             else name.startswith("_native_weight_") or value.numel() != original.numel()
         )
-        signature = (view if partitioned else None, tuple(value.shape))
+        field_view = view if partitioned else None
+        if field_view is not None and name == "_amax" and quantizer.is_static_block_quant:
+            blocks = quantizer.block_sizes or {}
+            shape = getattr(quantizer, "_original_shape", ())
+            field_view = (field_view, blocks.get(-1) or blocks.get(len(shape) - 1))
+        signature = (field_view, tuple(value.shape))
         previous = aliases.get(id(original))
         if previous is not None:
             if previous[0] != signature:
@@ -231,6 +238,9 @@ def plan_tp_input_quantizer_fields(quantizer, view, aliases, *, metadata_only=Fa
 def validate_tp_replicated_inputs(model, placed_inputs, aliases, *, metadata_only=False):
     """Register independent unplaced input consumers without inventing a physical shard."""
     for module in model.modules():
+        output = getattr(module, "output_quantizer", None)
+        if output is not None:
+            plan_tp_input_quantizer_fields(output, None, aliases, metadata_only=metadata_only)
         for _, _, input_name in quantized_weight_bindings(module):
             if (id(module), input_name) not in placed_inputs:
                 plan_tp_input_quantizer_fields(
@@ -268,6 +278,15 @@ def _tp_quantizer_layouts(model):
                 view,
                 has_bias=getattr(module, "bias", None) is not None,
             )
+            output = getattr(module, "output_quantizer", None)
+            if view.dim == 0 and view.size > 1 and output is not None:
+                plans.extend(
+                    (member, {}, {}, True)
+                    for member in output.modules()
+                    if isinstance(member, TensorQuantizer)
+                    and member.is_static_block_quant
+                    and getattr(member, "_original_shape", (None,))[-1] == view.shape[0]
+                )
             local = None
             members = (
                 list(container)
@@ -280,6 +299,14 @@ def _tp_quantizer_layouts(model):
                         "Composite TP weights require an explicit physical-view adapter."
                     )
                 if not quantizer.is_enabled:
+                    if (
+                        quantizer.pre_quant_scale is not None
+                        or quantizer.rotate_is_enabled
+                        or quantizer.rotate_back_is_enabled
+                    ):
+                        raise ValueError(
+                            "Disabled TP weights with active transforms require a physical-view adapter."
+                        )
                     continue
                 if quantizer.backend not in (None, "ggml"):
                     raise ValueError(
@@ -294,7 +321,14 @@ def _tp_quantizer_layouts(model):
             input_quantizer = getattr(module, input_name, None)
             fields = plan_tp_input_quantizer_fields(input_quantizer, view, aliases)
             placed_inputs.add((id(module), input_name))
-            if fields:
+            reset = (
+                isinstance(input_quantizer, TensorQuantizer)
+                and input_quantizer.is_static_block_quant
+                and view.dim == 1
+                and view.size > 1
+                and getattr(input_quantizer, "_original_shape", (None,))[-1] == view.shape[-1]
+            )
+            if fields or reset:
                 assert isinstance(input_quantizer, TensorQuantizer)
                 plans.append(
                     (input_quantizer, fields, {}, bool(input_quantizer.is_static_block_quant))
@@ -308,7 +342,7 @@ def prepare_quantizer_partitions(model, context):
     plans, error = [], None
     try:
         plans = _tp_quantizer_layouts(model)
-    except (ValueError, RuntimeError, TypeError) as exc:
+    except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     errors = sorted({value for value in _all_rank_values(context, error) if value})
     if errors:

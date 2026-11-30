@@ -157,16 +157,22 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             if _size(self.context.pipeline_mesh) > 1:
                 raise ValueError("Native PP requires a validated family transport")
             if _size(self.context.tensor_mesh) > 1 and not prepared:
-                validate_hf_tensor_parallelism(model, self.context.tensor_mesh)
+                plan = validate_hf_tensor_parallelism(model, self.context.tensor_mesh)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         _synchronize_validation(self.context, error)
         if _size(self.context.tensor_mesh) > 1 and not prepared:
             from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
 
-            prepare_packed_weights_for_tp(model)
-            apply_hf_tensor_parallelism(model, self.context.tensor_mesh)
+            _synchronize_placement_state(self.context, tuple(plan.items()))
+            packed = prepare_packed_weights_for_tp(
+                model, synchronize=lambda error: _synchronize_validation(self.context, error)
+            )
+            apply_hf_tensor_parallelism(model, self.context.tensor_mesh, plan)
             prepare_quantizer_partitions(model, self.context)
+            model._modelopt_bypass_torch_metadata = {"packed": packed, "plans": {"tp": plan}}
+        if hasattr(model, "_modelopt_bypass_torch_metadata"):
+            self.context.parallel_metadata[id(model)] = model._modelopt_bypass_torch_metadata
         model._modelopt_bypass_torch_mesh = self.device_mesh
         return model
 
