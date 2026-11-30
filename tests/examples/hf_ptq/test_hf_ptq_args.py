@@ -28,6 +28,7 @@ from _test_utils.mlflow import clean_env  # noqa: F401
 from _test_utils.torch.transformers_models import get_tiny_qwen3
 from transformers import Qwen3_5MoeConfig, Qwen3MoeConfig
 
+import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import (
     AutoQuantizeConfig,
@@ -778,6 +779,50 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
 def test_calib_seq_must_be_positive(monkeypatch):
     with pytest.raises(SystemExit):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--calib_seq", "0")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--kld_top_k", "16"],  # a KLD option without --kld_eval
+        ["--kld_eval", "--kld_num_examples", "0"],
+        ["--kld_eval", "--kld_score_tokens", "-1"],
+        ["--kld_eval", "--sparsity_fmt", "sparsegpt"],
+        ["--kld_eval", "--low_memory_mode"],
+    ],
+)
+def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
+    with pytest.raises(SystemExit):
+        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
+
+
+def test_kld_eval_scores_the_quantized_model_before_export(monkeypatch, capsys):
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--qformat", "int8", "--batch_size", "1"),
+        *("--kld_eval", "--kld_max_new_tokens", "4", "--kld_top_k", "8", "--kld_score_tokens", "0"),
+    )
+    model = get_tiny_qwen3().eval()
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **k: (None, None))
+    monkeypatch.setattr(hf_ptq, "pre_quantize", lambda *a: (None, None, None))
+    monkeypatch.setattr(hf_ptq.kld_eval, "load_prompts", lambda *a: [[2, 3, 4, 5]])
+    monkeypatch.setattr(
+        hf_ptq,
+        "mono_quantize",
+        lambda args, cfg, full_model, *a: mtq.quantize(
+            full_model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.tensor([[2, 3, 4, 5]]))
+        ),
+    )
+    printed_before_export = []
+    monkeypatch.setattr(
+        hf_ptq, "post_quantize", lambda *a: printed_before_export.append(capsys.readouterr().out)
+    )
+
+    hf_ptq.quantize_main(args, model, model, "qwen3", False, None, tokenizer, torch.device("cpu"))
+
+    (line,) = [x for x in printed_before_export[0].splitlines() if x.startswith("KLD: ")]
+    assert float(line.split()[1]) > 0
 
 
 def test_mlflow_rejects_a_bad_tracking_uri(monkeypatch):

@@ -765,6 +765,19 @@ A run that cannot shard the model the way the plan asks fails before loading, ra
 
 ## Evaluate Accuracy
 
+### KL divergence before export
+
+`--kld_eval` compares the calibrated model with the original model, before export, and prints one number:
+
+```bash
+python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
+# ... KLD: <score> nats
+```
+
+Before calibration, the original model writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, in batches of `--kld_generation_batch_size` (64). At `--kld_score_tokens` (512) evenly spaced positions per continuation, it keeps its `--kld_top_k` (2048) most likely tokens in host memory, about 2.5 GB at the defaults. After calibration, the score is KL(original ‖ quantized) over those tokens, averaged within each prompt and then across prompts. A lower score means the quantized model stays closer to the original. Nothing is written to disk, and the flag does not change the exported checkpoint.
+
+The evaluation runs in a single process (the model may span several GPUs) on text-only models. It refuses `torchrun` launches, layerwise calibration, `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
+
 ### TensorRT-LLM Validation
 
 A list of accuracy validation benchmarks are provided in the [llm_eval](../llm_eval/README.md) directory. Right now MMLU is supported in this example by specifying the `--tasks` flag running the scripts mentioned above.

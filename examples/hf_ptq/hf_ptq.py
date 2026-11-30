@@ -23,6 +23,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import kld_eval
 import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
@@ -1106,6 +1107,25 @@ def quantize_main(
             print("Layerwise export: forcing --skip_generate, the model is left in export form.")
         args.skip_generate = True
 
+    if args.kld_eval:
+        # Refuse before calibrating, so a run that cannot be scored costs nothing.
+        spec = get_ptq_spec(model_type)
+        refusals = {
+            "layerwise calibration": is_layerwise or args.layerwise_export,
+            "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
+            "models that cannot generate": spec.generation_unsupported,
+            "a tokenizer without a pad or EOS token": tokenizer is None
+            or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
+            # These runs save AutoQuantize scores and leave no quantized model to score.
+            "an AutoQuantize format shard": getattr(args, "auto_quantize_format_shard", None),
+            "an AutoQuantize search that defers calibration": aq_config is not None
+            and aq_config.finalize_algorithm is not None
+            and not _auto_quantize_finalizes(recipe, args),
+        }
+        for what, refused in refusals.items():
+            if refused:
+                raise ValueError(f"--kld_eval does not support {what}.")
+
     if args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
         # since get_max_batch_size can't handle multimodal inputs
@@ -1187,6 +1207,25 @@ def quantize_main(
         args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
     )
 
+    kld_reference = None
+    if args.kld_eval:
+        assert tokenizer is not None  # refused above; narrows the type
+        prompts = kld_eval.load_prompts(
+            full_model, tokenizer, args.kld_dataset, args.kld_num_examples, args.kld_max_new_tokens
+        )
+        kld_reference = kld_eval.collect_reference(
+            full_model,
+            prompts,
+            pad_token_id=tokenizer.eos_token_id
+            if tokenizer.pad_token_id is None
+            else tokenizer.pad_token_id,
+            max_new_tokens=args.kld_max_new_tokens,
+            generation_batch_size=args.kld_generation_batch_size,
+            top_k=args.kld_top_k,
+            score_tokens=args.kld_score_tokens,
+            seed=args.kld_seed,
+        )
+
     if aq_config is not None:
         assert isinstance(recipe, ModelOptAutoQuantizeRecipe)
         if not _run_auto_quantize_recipe(
@@ -1258,6 +1297,10 @@ def quantize_main(
         # The cast reads the source MXFP4 ``*_scales``/``*_blocks`` tensors from the local
         # checkpoint directory main() downloaded.
         apply_cast_mxfp4_to_nvfp4(language_model, args.local_checkpoint_path)
+
+    if kld_reference is not None:
+        print(f"KLD: {kld_eval.score(full_model, kld_reference):.6f} nats")
+        del kld_reference
 
     post_quantize(
         args,
@@ -1582,6 +1625,39 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    kld = parser.add_argument_group(
+        "KLD evaluation",
+        "Before export, score the quantized model against the original one: KL(original || "
+        "quantized) in nats over the original's top-k tokens, on its greedy continuations of "
+        "chat prompts. Prints one number and writes nothing to disk.",
+    )
+    kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
+    kld.add_argument(
+        "--kld_dataset",
+        default="nvidia/balanced-benchmark-prompts-short-1000",
+        help="Hugging Face dataset whose `test` split has a `messages` column.",
+    )
+    kld.add_argument(
+        "--kld_num_examples", type=int, default=300, help="Prompts, from the start of the split."
+    )
+    kld.add_argument(
+        "--kld_max_new_tokens", type=int, default=1024, help="Most tokens generated per prompt."
+    )
+    kld.add_argument("--kld_generation_batch_size", type=int, default=64)
+    kld.add_argument(
+        "--kld_top_k",
+        type=int,
+        default=2048,
+        help="Tokens of the original model's distribution compared at each position.",
+    )
+    kld.add_argument(
+        "--kld_score_tokens",
+        type=int,
+        default=512,
+        help="Evenly spaced positions scored per continuation; 0 scores every position.",
+    )
+    kld.add_argument("--kld_seed", type=int, default=0)
+
     add_mlflow_args(parser, HF_PTQ)
 
     args = parser.parse_args()
@@ -1651,7 +1727,34 @@ def parse_args() -> argparse.Namespace:
             "pass --offload_folder to enable it."
         )
 
+    _check_kld_args(args, parser)
     return args
+
+
+def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    options = [name for name in vars(args) if name.startswith("kld_") and name != "kld_eval"]
+    if not args.kld_eval:
+        changed = [f"--{n}" for n in options if getattr(args, n) != parser.get_default(n)]
+        if changed:
+            parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
+        return
+    sizes = ("kld_num_examples", "kld_max_new_tokens", "kld_generation_batch_size", "kld_top_k")
+    for name in sizes:
+        if getattr(args, name) < 1:
+            parser.error(f"--{name} must be positive.")
+    if args.kld_score_tokens < 0:
+        parser.error("--kld_score_tokens must be non-negative.")
+    # The reference stays in this process's memory and is scored by the same process.
+    refusals = {
+        "a torchrun launch": os.environ.get("RANK") is not None or args.use_fsdp2,
+        "--sparsity_fmt": args.sparsity_fmt != "dense",
+        "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
+        "--low_memory_mode": args.low_memory_mode,
+        "--offload_folder": args.offload_folder is not None,
+    }
+    for what, refused in refusals.items():
+        if refused:
+            parser.error(f"--kld_eval does not support {what}.")
 
 
 # Derived state and the tracking settings themselves; everything else argparse parsed is a
