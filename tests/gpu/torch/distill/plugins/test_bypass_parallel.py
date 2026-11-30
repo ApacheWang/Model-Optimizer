@@ -44,6 +44,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.quantization as mtq
@@ -2544,6 +2545,34 @@ def test_physical_owner_entry_failure_agrees_before_another_mesh(bypass_cpu_work
         bypass_cpu_workers.job_timeout, bypass_cpu_workers.failure_grace = timeout, grace
 
 
+def test_native_context_dict_attention_mask_uses_fallback():
+    # Native model APIs are optional outside the dedicated stable-5.23 lane.
+    hf = pytest.importorskip("transformers", minversion="5.23")
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    model = hf.LlamaForCausalLM(
+        hf.LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            use_cache=False,
+        )
+    ).to(torch.bfloat16)
+    model.config._attn_implementation = "sdpa"
+    adapter = TransformersBypassAdapter()
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4]]),
+        "valid_mask": torch.ones(1, 4, dtype=torch.bool),
+        "attention_mask": {"full_attention": torch.ones(1, 1, 4, 4, dtype=torch.bool)},
+    }
+    with pytest.raises(ValueError, match="Native CP"):
+        adapter._cp_inputs(model, batch)
+
+
 @contextmanager
 def _native_attention_calls(native):
     counts = {"forward": 0, "backward": 0}
@@ -2608,8 +2637,6 @@ def _context_relative_error(actual, expected):
 
 
 def _context_sdpa_probe(mesh, length, native):
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
     from modelopt.torch.distill.plugins.transformers.context_parallel import CPSequenceLayout
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -2675,10 +2702,9 @@ def _context_block_observations(model, records):
 
 
 def _context_worker(rank, size, fallback, output_dir=None, source=None):
-    from torch.distributed.device_mesh import init_device_mesh
+    # Optional native HF and Triton APIs are admitted by the enclosing integration test.
     from transformers import LlamaConfig, LlamaForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
-    from modelopt.torch.distill._bypass_optimizer import Lion
     from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
     from modelopt.torch.distill.plugins.transformers.context_parallel import CPSequenceLayout
     from modelopt.torch.quantization.ggml.scale_fields import (
@@ -2954,12 +2980,13 @@ def _context_worker(rank, size, fallback, output_dir=None, source=None):
                 "observed_replays": len(actual_masks),
             }
         layout = CPSequenceLayout(mesh["cp"], length, device=device)
-        for actual, index in zip(actual_records, local_indices, strict=True):
-            expected = expected_records[index]
-            if fallback:
+        if fallback:
+            for actual in actual_records:
                 # Replicated replay differentiates disjoint query losses; recover the full VJP.
                 actual["input_vjp"] = actual["input_vjp"].float()
                 dist.all_reduce(actual["input_vjp"], group=mesh["cp"].get_group())
+        for actual, index in zip(actual_records, local_indices, strict=True):
+            expected = expected_records[index]
             errors = {}
             for field in ("output", "input_vjp"):
                 a, b = actual[field].float(), expected[field].float()
