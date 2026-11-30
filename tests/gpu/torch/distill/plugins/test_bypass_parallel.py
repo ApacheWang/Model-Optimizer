@@ -996,6 +996,8 @@ def _unequal_documents_worker(rank, size, padding_failure=False):
 
             with (
                 bounded_collectives(10),
+                # A real output head is needed for shared-embedding inspection.
+                patch.object(teacher, "get_output_embeddings", lambda: teacher.mlp, create=True),
                 patch.object(teacher, "get_input_embeddings", embeddings, create=True),
                 pytest.raises(ValueError, match="output-head setup failure") as refusal,
             ):
