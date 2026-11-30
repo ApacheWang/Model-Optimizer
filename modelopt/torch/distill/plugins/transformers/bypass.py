@@ -192,7 +192,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             if _size(self.context.tensor_mesh) > 1:
                 if prepared:
                     if not hasattr(model, "_modelopt_bypass_tp_outputs"):
-                        raise ValueError("Prepared native HF model lacks retained TP output declarations")
+                        raise ValueError(
+                            "Prepared native HF model lacks retained TP output declarations"
+                        )
                 else:
                     tp_plan = validate_hf_tensor_parallelism(model, self.context.tensor_mesh)
 
@@ -200,6 +202,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             error = f"{type(exc).__name__}: {exc}"
         _synchronize_validation(self.context, error)
         if _size(self.context.tensor_mesh) > 1 and not prepared:
+            assert tp_plan is not None
             from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
 
             _synchronize_placement_state(self.context, tuple(tp_plan.items()))

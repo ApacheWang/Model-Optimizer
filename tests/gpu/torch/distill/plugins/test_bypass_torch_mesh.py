@@ -556,7 +556,6 @@ def _torch_mesh_validation_worker(rank, size, failure):
             with torch.no_grad():
                 layer.weight.add_(1)
         elif failure == "wrong_shape":
-
             quantizer._native_weight_meta["source_shape"] = (30, 32)
         else:
             del quantizer._native_weight_codes
@@ -601,7 +600,6 @@ def _torch_mesh_validation_worker(rank, size, failure):
 
 @pytest.mark.parametrize(
     "failure", ["wrong_shape", "missing_codes", "biased_rotation", "stale_pin", "changing_plan"]
-
 )
 @pytest.mark.timeout(180)
 def test_raw_torch_mesh_validation_is_collective(bypass_cpu_workers, failure):
