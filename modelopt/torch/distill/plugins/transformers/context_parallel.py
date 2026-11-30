@@ -35,6 +35,20 @@ _ACTIVE_LAYOUT: contextvars.ContextVar["CPSequenceLayout | None"] = contextvars.
 )
 
 
+def _ring_sdpa_backends():
+    from torch.nn.attention import SDPBackend
+
+    return [
+        backend
+        for backend, enabled in (
+            (SDPBackend.FLASH_ATTENTION, torch.backends.cuda.flash_sdp_enabled),
+            (SDPBackend.EFFICIENT_ATTENTION, torch.backends.cuda.mem_efficient_sdp_enabled),
+            (SDPBackend.CUDNN_ATTENTION, torch.backends.cuda.cudnn_sdp_enabled),
+        )
+        if enabled()
+    ]
+
+
 class _NativeCPUnavailableError(RuntimeError):
     pass
 
@@ -174,7 +188,9 @@ class CPSequenceLayout:
                     **previous_handlers,
                     **custom_ops,
                 }
-                with _AttentionMode(self, attention):
+                from torch.nn.attention import sdpa_kernel
+
+                with sdpa_kernel(_ring_sdpa_backends()), _AttentionMode(self, attention):
                     yield
             except BaseException:
                 failed = True
