@@ -141,8 +141,6 @@ def _tp_output_layouts(model, plan):
         elif name in (
             "all_reduce",
             "moe_tp_experts",
-            "replicate",
-            "replicated_with_grad_allreduce",
         ):
             layout = Replicate()
         else:

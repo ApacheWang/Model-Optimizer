@@ -19,6 +19,8 @@ from itertools import pairwise
 
 import torch
 
+from ..._bypass_capture import _valid_token_mask
+
 __all__ = ["batch_documents", "document_batches", "empty_document_batch"]
 
 
@@ -160,7 +162,13 @@ def empty_document_batch(batch):
     # A vision placeholder, mRoPE position or recurrent context cannot be replaced
     # by an arbitrary first token. Preserve the document's complete forward inputs.
     document = dict(batch)
-    document["valid_mask"] = torch.zeros_like(batch["input_ids"], dtype=torch.bool)
-    if "loss_mask" in document:
+    mask = _valid_token_mask(batch)
+    if mask is None:
+        tokens = batch.get("input_ids")
+        if tokens is None:
+            tokens = batch["inputs_embeds"]
+        mask = torch.empty(tokens.shape[:2], dtype=torch.bool, device=tokens.device)
+    document["valid_mask"] = torch.zeros_like(mask, dtype=torch.bool)
+    if document.get("loss_mask") is not None:
         document["loss_mask"] = torch.zeros_like(document["loss_mask"], dtype=torch.bool)
     return document
