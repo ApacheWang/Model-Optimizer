@@ -159,6 +159,8 @@ def _pinned_native_fields(quantizer, view, fields, source):
 
 def native_weight_partition(quantizer, view, source=None):
     """Plan native fields using the original global source or a decoded local staged master."""
+    if view.size > 1 and quantizer.is_enabled and quantizer._if_calib:
+        raise ValueError("Native TP weight calibration must be disabled before placement.")
     if not quantizer.fake_quant:
         raise ValueError("Stage packed weights before applying tensor parallelism.")
     blocks = {
@@ -288,7 +290,7 @@ def native_weight_partition(quantizer, view, source=None):
 
 @torch.inference_mode(False)
 @torch.no_grad()
-def prepare_packed_weights_for_tp(model):
+def prepare_packed_weights_for_tp(model, *, synchronize=None):
     """Stage packed parameters as logical masters while retaining authoritative native bytes.
 
     Call before HF shards parameters. Bypass placement metadata records the original
@@ -298,6 +300,35 @@ def prepare_packed_weights_for_tp(model):
     peak staging storage includes those payloads, new masters/pins and decoder scratch.
     Megatron distributed checkpointing does not support staged packed weights.
     """
+    journal = []
+    names = ("_fake_quant", "_enable_pre_quant_scale", "_rotate", "_native_weight_meta")
+    try:
+        if synchronize is None:
+            return _stage_packed_weights(model, journal, names)
+        error, metadata = None, {}
+        try:
+            metadata = _stage_packed_weights(model, journal, names)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        synchronize(error)
+        return metadata
+    except BaseException:
+        for module, weight, quantizer, buffers, attributes, real_gemm in reversed(journal):
+            quantizer._buffers = buffers
+            for attribute in names:
+                if attribute in attributes:
+                    setattr(quantizer, attribute, attributes[attribute])
+                else:
+                    quantizer.__dict__.pop(attribute, None)
+            dict.__setitem__(module._parameters, "weight", weight)
+            if real_gemm is _MISSING:
+                module.__dict__.pop("_use_real_quant_gemm", None)
+            else:
+                module._use_real_quant_gemm = real_gemm
+        raise
+
+
+def _stage_packed_weights(model, journal, names):
     candidates, aliases, owners = [], {}, {}
     for name, module in model.named_modules():
         weight = module._parameters.get("weight")
@@ -325,71 +356,53 @@ def prepare_packed_weights_for_tp(model):
         if owners.setdefault(id(quantizer), key) != key:
             raise ValueError("One native quantizer cannot own multiple physical packed weights.")
         candidates.append((name, module, quantizer, native, key))
-    metadata, journal, masters, representations = {}, [], {}, {}
-    names = ("_fake_quant", "_enable_pre_quant_scale", "_rotate", "_native_weight_meta")
-    try:
-        for name, module, quantizer, native, key in candidates:
-            scale = quantizer._scale
-            swizzled = isinstance(native, NVFP4QTensor) and scale.dtype == torch.uint8
-            if swizzled:
-                scale = cutlass_fp4_scale_to_modelopt_fp4_scale(
-                    scale, native.metadata["shape"][-2:]
-                )
-            master = None
-            if key not in masters:
-                master = native.dequantize(
-                    dtype=native.metadata["dtype"],
-                    block_sizes=quantizer.block_sizes,
-                    scale=scale,
-                    double_scale=getattr(quantizer, "_double_scale", None),
-                    scale_zeros=getattr(quantizer, "_scale_zeros", None),
-                )
-            journal.append(
-                (
-                    module,
-                    module._parameters["weight"],
-                    quantizer,
-                    dict(quantizer._buffers),
-                    {key: quantizer.__dict__[key] for key in names if key in quantizer.__dict__},
-                    module.__dict__.get("_use_real_quant_gemm", _MISSING),
-                )
+    metadata, masters, representations = {}, {}, {}
+    for name, module, quantizer, native, key in candidates:
+        scale = quantizer._scale
+        swizzled = isinstance(native, NVFP4QTensor) and scale.dtype == torch.uint8
+        if swizzled:
+            scale = cutlass_fp4_scale_to_modelopt_fp4_scale(scale, native.metadata["shape"][-2:])
+        master = None
+        if key not in masters:
+            master = native.dequantize(
+                dtype=native.metadata["dtype"],
+                block_sizes=quantizer.block_sizes,
+                scale=scale,
+                double_scale=getattr(quantizer, "_double_scale", None),
+                scale_zeros=getattr(quantizer, "_scale_zeros", None),
             )
-            if key not in masters:
-                representations[key] = {
-                    "native_metadata": dict(native.metadata),
-                    "fake_quant": quantizer.fake_quant,
-                    "enable_pre_quant_scale": quantizer._enable_pre_quant_scale,
-                    "rotate": quantizer._rotate,
-                }
-                if swizzled:
-                    representations[key]["scale_layout"] = tuple(quantizer._scale.shape)
-                    quantizer._set_buffer("_scale", scale)
-                quantizer._fake_quant = True
-                quantizer._enable_pre_quant_scale = False
-                quantizer.disable_rotate()
-                pin_native_weight(quantizer, native, master)
-                quantizer._native_weight_meta["native_scale_buffers"] = True
-                masters[key] = torch.nn.Parameter(master, requires_grad=False)
-            metadata[name] = dict(representations[key])
-            metadata[name]["real_quant_gemm"] = getattr(module, "_use_real_quant_gemm", None)
-            # Bypass compressed-checkpoint loading, which rewraps same-shaped FP8 parameters.
-            dict.__setitem__(module._parameters, "weight", masters[key])
-            if hasattr(module, "_use_real_quant_gemm"):
-                module._use_real_quant_gemm = False
-    except BaseException:
-        for module, weight, quantizer, buffers, attributes, real_gemm in reversed(journal):
-            quantizer._buffers = buffers
-            for attribute in names:
-                if attribute in attributes:
-                    setattr(quantizer, attribute, attributes[attribute])
-                else:
-                    quantizer.__dict__.pop(attribute, None)
-            module._parameters["weight"] = weight
-            if real_gemm is _MISSING:
-                module.__dict__.pop("_use_real_quant_gemm", None)
-            else:
-                module._use_real_quant_gemm = real_gemm
-        raise
+        journal.append(
+            (
+                module,
+                module._parameters["weight"],
+                quantizer,
+                dict(quantizer._buffers),
+                {key: quantizer.__dict__[key] for key in names if key in quantizer.__dict__},
+                module.__dict__.get("_use_real_quant_gemm", _MISSING),
+            )
+        )
+        if key not in masters:
+            representations[key] = {
+                "native_metadata": dict(native.metadata),
+                "fake_quant": quantizer.fake_quant,
+                "enable_pre_quant_scale": quantizer._enable_pre_quant_scale,
+                "rotate": quantizer._rotate,
+            }
+            if swizzled:
+                representations[key]["scale_layout"] = tuple(quantizer._scale.shape)
+                quantizer._set_buffer("_scale", scale)
+            quantizer._fake_quant = True
+            quantizer._enable_pre_quant_scale = False
+            quantizer.disable_rotate()
+            pin_native_weight(quantizer, native, master)
+            quantizer._native_weight_meta["native_scale_buffers"] = True
+            masters[key] = torch.nn.Parameter(master, requires_grad=False)
+        metadata[name] = dict(representations[key])
+        metadata[name]["real_quant_gemm"] = getattr(module, "_use_real_quant_gemm", None)
+        # Bypass compressed-checkpoint loading, which rewraps same-shaped FP8 parameters.
+        dict.__setitem__(module._parameters, "weight", masters[key])
+        if hasattr(module, "_use_real_quant_gemm"):
+            module._use_real_quant_gemm = False
     return metadata
 
 
@@ -431,6 +444,7 @@ def native_tp_weight_view(name, shape, placement, mesh, *, allow_expert_axis=Fal
     )
 
 
+@torch.inference_mode(False)
 def validate_native_weight_partition(quantizer, view, *, packed=False):
     """Validate physical field geometry using metadata only, before changing a model."""
     probe = copy.copy(quantizer)
@@ -465,16 +479,16 @@ def validate_native_weight_partition(quantizer, view, *, packed=False):
     cls = get_native_tensor_class(meta["class"])
     if cls not in _NATIVE_TP_CODECS:
         raise ValueError("This native codec needs its own physical payload TP partitioner.")
-    packed = cls is NVFP4QTensor
+    elements_per_code = 2 if cls is NVFP4QTensor else 1
     codes = getattr(probe, "_native_weight_codes", None)
     if codes is None:
         raise ValueError("Pinned native payload is missing its code buffer.")
     codes = codes.view(meta["code_dtype"])
     shape = tuple(meta["source_shape"])
-    if codes.numel() % shape[0] or codes.numel() // shape[0] * (2 if packed else 1) < shape[1]:
+    if codes.numel() % shape[0] or codes.numel() // shape[0] * elements_per_code < shape[1]:
         raise ValueError("Native code padding does not match complete logical weight rows.")
     if shape == view.shape and view.dim == 1:
-        view.intervals(2 if packed else 1)
+        view.intervals(elements_per_code)
 
 
 def validate_tp_output_quantizer(quantizer, view, *, has_bias=False):
@@ -486,8 +500,11 @@ def validate_tp_output_quantizer(quantizer, view, *, has_bias=False):
             continue
         enabled = member.is_enabled and (member._if_quant or member._if_calib)
         if view.dim == 1:
-            if has_bias and member.rotate_is_enabled and not member.rotate_back_is_enabled:
-                raise ValueError("Rowwise TP output rotation must run after bias addition.")
+            if has_bias and (
+                member.pre_quant_scale is not None
+                or (member.rotate_is_enabled and not member.rotate_back_is_enabled)
+            ):
+                raise ValueError("Rowwise TP output transforms must run after bias addition.")
             if enabled:
                 raise ValueError(
                     "Rowwise TP output quantization must run after the native reduction."
@@ -542,6 +559,10 @@ def _validate_rowwise_activation_statistics(quantizer, view, blocks, channel_blo
         return
     if quantizer._if_calib:
         raise ValueError("Rowwise TP input calibration must be disabled before placement.")
+    if quantizer._if_quant and quantizer.backend is not None:
+        raise ValueError(
+            "Rowwise TP input backend requires an explicit shard-local implementation."
+        )
     if (quantizer.bias or {}).get("type") == "dynamic":
         raise ValueError("Rowwise TP dynamic activation bias requires global channel statistics.")
     if channel_block:
@@ -561,8 +582,11 @@ def _validate_rowwise_activation_statistics(quantizer, view, blocks, channel_blo
     if blocks.get("type") != "dynamic":
         axes = quantizer.axis
         axes = (axes,) if isinstance(axes, int) else axes or ()
-        if -1 in axes:
-            return
+        shape = getattr(quantizer, "_original_shape", ())
+        if shape:
+            retained = {dim for dim in range(len(shape)) if dim in axes or dim - len(shape) in axes}
+            if len(shape) - 1 in retained and len(retained) < len(shape):
+                return
         consumed = getattr(quantizer, "_consumed_block_sizes", None) or blocks
         reduced = {
             axis for axis, size in consumed.items() if isinstance(axis, int) and size is None
@@ -605,12 +629,37 @@ def _activation_checkpoint_fields(quantizer, view, blocks):
     return fields
 
 
+def _activation_blocks(quantizer):
+    blocks = quantizer.block_sizes or getattr(quantizer, "_consumed_block_sizes", None)
+    if blocks:
+        return blocks
+    # A per-channel forward replaces all-None blocks with their positive retained
+    # axes. Check that the serialized axes still match the original descriptor.
+    checkpoint = getattr(quantizer, "_native_tp_activation_checkpoint", None)
+    recorded = checkpoint.get("block_sizes") if isinstance(checkpoint, dict) else None
+    if isinstance(recorded, dict) and recorded:
+        reduced = [axis for axis in recorded if isinstance(axis, int)]
+        if reduced and all(recorded[axis] is None for axis in reduced):
+            retained = quantizer.axis
+            retained = (retained,) if isinstance(retained, int) else retained or ()
+            ndim = len(reduced) + len(retained)
+            if all(-ndim <= axis < ndim for axis in reduced) and set(retained) == set(
+                range(ndim)
+            ) - {axis % ndim for axis in reduced}:
+                return recorded
+    return {}
+
+
 def activation_partition(quantizer, view):
     """Align row-parallel input fields; legacy flattened blocks require original geometry."""
     if view.dim != 1 or view.size == 1:
         return {}
-    blocks = quantizer.block_sizes or {}
+    blocks = _activation_blocks(quantizer)
     original_shape = getattr(quantizer, "_original_shape", ())
+    if not original_shape and any(
+        isinstance(axis, int) and axis >= 0 and block is not None for axis, block in blocks.items()
+    ):
+        raise ValueError("Positive activation block axes require original calibration geometry.")
     channel_block = blocks.get(-1) or blocks.get(len(original_shape) - 1)
     if channel_block is None and blocks.get("type") == "dynamic":
         sizes = [
@@ -631,7 +680,7 @@ def activation_partition(quantizer, view):
         return {}
     if checkpoint_fields is not None:
         return {**checkpoint_fields, "_native_tp_activation_layout": layout}
-    fields = {}
+    fields: dict = {}
     for name in ("_amax", "_global_amax", "_pre_quant_scale", "_bias_value"):
         value = getattr(quantizer, name, None)
         if value is None or value.numel() == 1:
@@ -639,13 +688,7 @@ def activation_partition(quantizer, view):
         if name == "_amax" and blocks.get("type") == "dynamic" and not quantizer.is_mx_format:
             # E4M3 block scaling consumes amax.amax(), so retain the exact full calibration.
             continue
-        if value.shape[-1] == view.shape[-1]:
-            fields[name] = view.select(value.reshape(-1, view.shape[-1])).reshape(
-                *value.shape[:-1], -1
-            )
-        elif value.shape[-1] == view.local_shape[-1]:
-            fields[name] = value
-        elif name == "_amax" and channel_block and quantizer.is_static_block_quant:
+        if name == "_amax" and channel_block and quantizer.is_static_block_quant:
             # Full and local checkpoint maxima can both be flattened to (blocks, 1).
             if not original_shape or original_shape[-1] not in (
                 view.shape[-1],
@@ -670,6 +713,12 @@ def activation_partition(quantizer, view):
                 (-1, 1) if len(numeric_blocks) == 1 else (*value.shape[:-2], selected.shape[-1], 1)
             )
             fields[name] = selected.reshape(target)
+        elif value.shape[-1] == view.shape[-1]:
+            fields[name] = view.select(value.reshape(-1, view.shape[-1])).reshape(
+                *value.shape[:-1], -1
+            )
+        elif value.shape[-1] == view.local_shape[-1]:
+            fields[name] = value
         elif quantizer.block_sizes or (
             quantizer.axis is not None
             and -1 in ((quantizer.axis,) if isinstance(quantizer.axis, int) else quantizer.axis)

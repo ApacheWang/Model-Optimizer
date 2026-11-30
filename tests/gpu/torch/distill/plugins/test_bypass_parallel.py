@@ -28,11 +28,18 @@ from torch.nn import functional as F
 import modelopt.torch.distill as mtd
 import modelopt.torch.quantization as mtq
 from modelopt.torch.distill._bypass_parallel import prepare_quantizer_partitions
+from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
+from modelopt.torch.distill.plugins.transformers.parallel import native_mesh_context
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
 from modelopt.torch.quantization.utils.native_weight import get_pinned_native_weight
+
+try:
+    _require_transformers()
+except ImportError as exc:
+    pytest.skip(str(exc), allow_module_level=True)
 
 
 def _native_packed_tp_worker(rank, size, format_name, style):
@@ -158,14 +165,12 @@ def _native_packed_tp_worker(rank, size, format_name, style):
 def test_native_packed_tp_preserves_codes_projection_and_input_vjp(
     bypass_cpu_workers, format_name, style
 ):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_native_packed_tp_worker, format_name, style)
 
 
 @pytest.mark.parametrize("format_name", ["iq", "fp8", "nvfp4"])
 @pytest.mark.timeout(60)
 def test_native_mesh_adoption_preserves_forward_and_hooks(tmp_path, format_name):
-    pytest.importorskip("transformers", minversion="5.23")
     from torch.distributed.device_mesh import init_device_mesh
     from transformers import LlamaConfig, LlamaForCausalLM
     from transformers.distributed.utils import TransformersDeviceMesh
@@ -461,7 +466,6 @@ def _native_geometry_preflight_worker(rank, size):
 
 @pytest.mark.timeout(180)
 def test_native_geometry_preflight_matches_physical_field_ownership(bypass_cpu_workers):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_native_geometry_preflight_worker)
 
 
@@ -581,14 +585,12 @@ def _native_ep_transport_policy_worker(rank, size):
 
 @pytest.mark.timeout(240)
 def test_native_ep_transport_policy_reaches_hf_dispatcher(bypass_cpu_workers):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_native_ep_transport_policy_worker)
 
 
 def _native_context_replica_worker(rank, size):
+    # This HF distribution interface is available after the stable version gate.
     from transformers.distributed.utils import TransformersDeviceMesh
-
-    from modelopt.torch.distill.plugins.transformers.parallel import native_mesh_context
 
     assert size == 4
     shape = (1, 2, 2, 1, 1)
@@ -615,5 +617,4 @@ def _native_context_replica_worker(rank, size):
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("bypass_cpu_workers", [4], indirect=True)
 def test_native_context_combines_cp_and_data_replicas(bypass_cpu_workers):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_native_context_replica_worker)

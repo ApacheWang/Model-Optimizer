@@ -25,11 +25,13 @@ from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.qtensor import QTensorWrapper
 from modelopt.torch.quantization.repair_partition import (
     native_tp_weight_view,
+    native_weight_partition,
     prepare_packed_weights_for_tp,
     quantized_weight_bindings,
     validate_native_weight_partition,
     validate_tp_output_quantizer,
 )
+from modelopt.torch.quantization.utils.native_weight import get_pinned_native_weight
 
 from ..._bypass_parallel import (
     BypassMeshContext,
@@ -150,8 +152,20 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
 
     modules = dict(model.named_modules(remove_duplicate=False))
     expanded = plan is None
+    rules = None
     if expanded:
-        plan = model._expand_parallel_plan(model.tp_plan)
+        rules = model.tp_plan
+        config = getattr(model.config, "distributed_config", None)
+        override = getattr(config, "tp_plan", None)
+        if isinstance(override, dict):
+            rules = rules | override if override else {}
+            if not rules:
+                raise ValueError("Requested tensor parallelism requires a nonempty TP plan.")
+            unmatched = set(override) - set(model.tp_plan)
+            for rule in unmatched:
+                if not model._expand_parallel_plan({rule: override[rule]}):
+                    raise ValueError(f"Unknown TP override {rule!r}")
+        plan = model._expand_parallel_plan(rules)
     parameters = dict(model.named_parameters(remove_duplicate=False))
     aliases, placed_inputs = {}, set()
     for full, style in plan.items():
@@ -167,9 +181,7 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                 placed_inputs=placed_inputs,
             )
     validate_tp_replicated_inputs(model, placed_inputs, aliases, metadata_only=True)
-    _validate_hf_plan_aliases(
-        model, plan, modules, parameters, rules=model.tp_plan if expanded else None
-    )
+    _validate_hf_plan_aliases(model, plan, modules, parameters, rules=rules)
     for name in plan:
         if name in parameters:
             continue
@@ -184,6 +196,8 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
         raise ValueError(
             f"Native HF TP requires expanded parameter-key plans; unsupported key {name!r}."
         )
+
+    return plan
 
 
 def _validate_hf_plan_aliases(model, plan, modules, parameters, *, rules=None):
@@ -204,6 +218,15 @@ def _validate_hf_plan_aliases(model, plan, modules, parameters, *, rules=None):
                 raise ValueError(
                     f"Native HF TP does not support placing tied/shared owner alias {name!r}."
                 )
+
+    placed = {id(parameters[name]): name for name in plan if name in parameters}
+    for name, value in parameters.items():
+        primary = placed.get(id(value))
+        if primary is not None and name not in plan:
+            owner, _, slot = name.rpartition(".")
+            planned_owner, _, planned_slot = primary.rpartition(".")
+            if modules[owner] is not modules[planned_owner] or slot != planned_slot:
+                raise ValueError(f"Native HF TP cannot split tied parameter alias {name!r}.")
 
 
 def _synchronize_placement_state(context, *state):
@@ -251,6 +274,7 @@ def _expert_partitions(model, plan, context, adopted):
     return partitions, global_ids
 
 
+@torch.inference_mode(False)
 def _validate_parameter_geometry(
     module,
     name,
@@ -307,13 +331,31 @@ def _validate_parameter_geometry(
         if isinstance(container, (SequentialQuantizer, torch.nn.ModuleList))
         else [container]
     )
-    for quantizer in members:
+    for index, quantizer in enumerate(members):
         if not isinstance(quantizer, TensorQuantizer):
             raise ValueError("Composite TP weights require an explicit physical-view adapter.")
+        if not quantizer.is_enabled and (
+            quantizer.pre_quant_scale is not None
+            or quantizer.rotate_is_enabled
+            or quantizer.rotate_back_is_enabled
+        ):
+            raise ValueError(
+                "Disabled TP weights with active transforms require a physical-view adapter."
+            )
         if quantizer.is_enabled:
             if quantizer.backend not in (None, "ggml"):
                 raise ValueError(f"Backend {quantizer.backend!r} requires a native TP partitioner.")
             validate_native_weight_partition(quantizer, view, packed=native is not None)
+            if (
+                getattr(quantizer, "_native_weight_meta", None) is not None
+                and native is None
+                and not parameter.is_meta
+                and not isinstance(parameter, DTensor)
+            ):
+                source = parameter[index] if parameter.ndim == 3 and name != "weight" else parameter
+                if get_pinned_native_weight(quantizer, source) is None:
+                    raise ValueError("Pinned native source changed before partitioning.")
+                native_weight_partition(quantizer, view, view.select(source))
             if aliases is not None:
                 validate_tp_quantizer_aliases(quantizer, view, aliases, packed=native is not None)
     activation = getattr(module, input_name, None)
@@ -350,8 +392,14 @@ def parallelize_native_transformers(model, context, *, initialize=None):
     if saved is not None:
         error, layouts = None, {}
         try:
+            if initialize is not None:
+                raise ValueError("Initialization requires an undistributed model.")
             if (
-                saved["dense_ranks"] != context.device_mesh.mesh.tolist()
+                saved.get("dense_axes", model._device_mesh.mesh_dim_names)
+                != context.device_mesh.mesh_dim_names
+                or saved.get("expert_axes", model._mesh_manager._expert_mesh.mesh_dim_names)
+                != context.moe_mesh.mesh_dim_names
+                or saved["dense_ranks"] != context.device_mesh.mesh.tolist()
                 or saved["expert_ranks"] != context.moe_mesh.mesh.tolist()
             ):
                 raise ValueError(
@@ -400,8 +448,9 @@ def parallelize_native_transformers(model, context, *, initialize=None):
             ("fsdp", context.fsdp_mesh),
             ("pp", context.pipeline_mesh),
             ("ep", context.expert_mesh),
+            ("dp_replicate", context.replica_mesh),
         ):
-            if getattr(config, name + "_size") != mesh.size():
+            if getattr(config, name + "_size") != _size(mesh):
                 raise ValueError("Native HF config sizes must match the caller's realized meshes.")
         plans = model._resolve_parallel_plans(config)
         tp_plan, ep_plan, fsdp_plan = plans
@@ -476,10 +525,17 @@ def parallelize_native_transformers(model, context, *, initialize=None):
         error = f"{type(exc).__name__}: {exc}"
     try:
         _synchronize_validation(context, error)
+        assert plans is not None and partitions is not None and global_ids is not None
+        _synchronize_placement_state(
+            context, tuple(tuple(plan.items()) for plan in plans), config.ep_implementation
+        )
+        if not adopted and context.device_mesh.size() > 1:
+            packed = prepare_packed_weights_for_tp(
+                model, synchronize=lambda error: _synchronize_validation(context, error)
+            )
     except ValueError:
         _restore_parallel_plans(model, original_plans)
         raise
-    assert plans is not None and partitions is not None and global_ids is not None
     tp_plan, ep_plan, fsdp_plan = plans
     metadata = {
         "expert_global_ids": global_ids,
@@ -490,7 +546,7 @@ def parallelize_native_transformers(model, context, *, initialize=None):
     if not adopted:
         model.config.distributed_config = config
         if context.device_mesh.size() > 1:
-            metadata["packed"] = prepare_packed_weights_for_tp(model)
+            metadata["packed"] = packed
         if context.pipeline_mesh.size() > 1:
             apply_pipeline_parallelism(model, context.pipeline_mesh)
         if context.tensor_mesh.size() > 1:
@@ -542,6 +598,8 @@ def parallelize_native_transformers(model, context, *, initialize=None):
         apply_fully_sharded_data_parallelism(model, context.mesh_manager, fsdp_plan, ep_plan)
     names = {id(module): name for name, module in model.named_modules()}
     metadata.update(
+        dense_axes=context.device_mesh.mesh_dim_names,
+        expert_axes=context.moe_mesh.mesh_dim_names,
         dense_ranks=context.device_mesh.mesh.tolist(),
         expert_ranks=context.moe_mesh.mesh.tolist(),
         layouts_by_name={

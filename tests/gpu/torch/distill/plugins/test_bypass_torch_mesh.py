@@ -28,18 +28,27 @@ from torch.distributed.tensor import DTensor
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.distill._bypass_parallel import prepare_quantizer_partitions
+from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
+from modelopt.torch.distill.plugins.transformers.parallel import validate_hf_tensor_parallelism
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
-from modelopt.torch.quantization.qtensor import FP8QTensor
+from modelopt.torch.quantization.qtensor import FP8QTensor, QTensorWrapper
 from modelopt.torch.quantization.utils.native_weight import pin_native_weight
 from modelopt.torch.quantization.utils.shared_input import (
     SharedWeightGlobalAmaxState,
     iter_shared_quant_states,
 )
+
+try:
+    _require_transformers()
+except ImportError as exc:
+    pytest.skip(str(exc), allow_module_level=True)
 
 
 def _tiny_model(num_hidden_layers=1, *, experts=False):
@@ -151,6 +160,16 @@ def _snapshot(model):
         native_meta,
         activation_state,
         dict(model.named_modules(remove_duplicate=False)),
+        {
+            name: copy.deepcopy(marker)
+            for name, (_, marker) in markers.items()
+            if isinstance(marker, dict)
+        },
+        [
+            (module, copy.deepcopy(module._native_tp_activation_checkpoint))
+            for module in model.modules()
+            if hasattr(module, "_native_tp_activation_checkpoint")
+        ],
     )
 
 
@@ -166,7 +185,13 @@ def _assert_unchanged(model, snapshot):
         native_meta,
         activation_state,
         modules,
+        marker_values,
+        checkpoint_values,
     ) = snapshot
+    for name, original in marker_values.items():
+        assert getattr(model, name) == original
+    for module, original in checkpoint_values:
+        assert module._native_tp_activation_checkpoint == original
     current_modules = dict(model.named_modules(remove_duplicate=False))
     assert current_modules.keys() == modules.keys()
     assert all(current_modules[name] is module for name, module in modules.items())
@@ -186,7 +211,10 @@ def _assert_unchanged(model, snapshot):
     assert not replaced, f"Parameters/buffers replaced before refusal: {replaced}"
     for name, tensor in current.items():
         local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
-        torch.testing.assert_close(local, values[name], rtol=0, atol=0)
+        if isinstance(tensor, QTensorWrapper):
+            assert torch.equal(local.view(torch.uint8), values[name].view(torch.uint8))
+        else:
+            torch.testing.assert_close(local, values[name], rtol=0, atol=0)
     for module, original in hooks:
         current_hooks = {
             name: dict(value)
@@ -241,7 +269,9 @@ def _native_mesh(expert_parallel=False):
 
 
 def _torch_mesh_state_worker(rank, size, route, state):
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    # The optional HF config is imported after the module version gate.
+    from transformers.distributed.configuration_utils import DistributedConfig
 
     assert size == 2
     fields = state.startswith("adopt_fields")
@@ -252,8 +282,43 @@ def _torch_mesh_state_worker(rank, size, route, state):
         else _native_mesh(expert_parallel=experts)
     )
     model = _tiny_model(experts=experts)
+    if state in ("plan_peer", "replica_size", "stage_peer"):
+        # HF configuration and a packed owner on an unplanned module exercise
+        # refusal before HF installs any parameters or hooks.
+        if state == "stage_peer":
+            model = mtq.quantize(
+                model, {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None}
+            )
+            layer = model.lm_head
+            model._tp_plan = {k: v for k, v in model.tp_plan.items() if not k.startswith("lm_head")}
+            native, scale = FP8QTensor.quantize(layer.weight.detach(), axis=0)
+            layer.weight_quantizer.set_from_attribute_config(
+                QuantizerAttributeConfig(num_bits=(4, 3), axis=0, fake_quant=False, enable=True)
+            )
+            layer.weight_quantizer._set_buffer("_scale", scale)
+            layer.weight = QTensorWrapper(native)
+            layer.weight_quantizer._pass_through_bwd = rank == 0
+            diagnostic = "backward policy"
+        else:
+            model.config.distributed_config = DistributedConfig(
+                tp_size=2,
+                dp_replicate_size=2 if state == "replica_size" else 1,
+                tp_plan={
+                    "model.layers.*.self_attn.q_proj": "rowwise_rep" if rank == 1 else "colwise"
+                },
+            )
+            diagnostic = "config sizes" if state == "replica_size" else "agree"
+        snapshot = _snapshot(model)
+        adapter = TransformersBypassAdapter(mesh)
+        with bounded_collectives(10), pytest.raises(ValueError, match=diagnostic) as refusal:
+            adapter.parallelize(model)
+        errors = [None] * size
+        dist.all_gather_object(errors, str(refusal.value))
+        assert errors[0] == errors[1]
+        _assert_unchanged(model, snapshot)
+        return
     original_containers = []
-    if fields:
+    if fields or state == "packed_override":
         model = mtq.quantize(
             model,
             {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None},
@@ -264,13 +329,33 @@ def _torch_mesh_state_worker(rank, size, route, state):
             if hasattr(module, "_first_proj_weight_quantizers_attr")
             for name in (module._first_proj_weight_quantizers_attr, "down_proj_weight_quantizers")
         ]
+    if state == "packed_override":
+        model.config.distributed_config = DistributedConfig(
+            tp_size=2, tp_plan={"model.layers.*.self_attn.q_proj": "rowwise_rep"}
+        )
+        layer = model.model.layers[0].self_attn.q_proj
+        native, scale = FP8QTensor.quantize(layer.weight.detach(), axis=0)
+        layer.weight_quantizer.set_from_attribute_config(
+            QuantizerAttributeConfig(num_bits=(4, 3), axis=0, fake_quant=False, enable=True)
+        )
+        layer.weight_quantizer._set_buffer("_scale", scale)
+        layer.weight = QTensorWrapper(native)
+    if experts:
+        assert len(original_containers) == 2
+        assert all(len(container) == 4 for _, _, container in original_containers)
     adapter = TransformersBypassAdapter(mesh)
     with bounded_collectives(10):
         assert adapter.parallelize(model) is model
     assert isinstance(model.model.layers[0].self_attn.q_proj.weight, DTensor)
+    if state == "packed_override":
+        assert tuple(layer.weight.to_local().shape) == (32, 16)
+        saved = adapter.context.parallel_metadata[id(model)]["packed"]
+        assert saved["model.layers.0.self_attn.q_proj"]["fake_quant"] is False
+        adapter = TransformersBypassAdapter(mesh)
+        adapter.parallelize(model)
+        assert adapter.context.parallel_metadata[id(model)]["packed"] is saved
+        return
     if fields:
-        from transformers.distributed.configuration_utils import DistributedConfig
-
         del model._modelopt_bypass_placement
         for module, name, container in original_containers:
             assert isinstance(module.gate_up_proj, DTensor)
@@ -311,6 +396,8 @@ def _torch_mesh_state_worker(rank, size, route, state):
         del model._modelopt_bypass_placement
         if rank == 1:
             model = _tiny_model()
+    elif state == "axis_names" and rank == 1:
+        model._modelopt_bypass_placement["dense_axes"] = ("cp",)
     elif state == "mesh_policy":
         if route == "raw":
             other = DeviceMesh.from_group(_mesh_group(), "cpu", mesh_dim_names=("tp",))
@@ -323,8 +410,8 @@ def _torch_mesh_state_worker(rank, size, route, state):
         adapter = TransformersBypassAdapter(mesh)
     context_state = None
     if fields:
-        adapter.context.parallel_metadata[id(model)] = {"previous": object()}
-        adapter.context.tp_quantizer_layouts[id(model)] = {"previous": object()}
+        adapter.context.parallel_metadata[id(model)] = {"previous": "original"}
+        adapter.context.tp_quantizer_layouts[id(model)] = {"previous": "original"}
         context_state = [
             (mapping, dict(mapping))
             for mapping in (adapter.context.parallel_metadata, adapter.context.tp_quantizer_layouts)
@@ -338,7 +425,12 @@ def _torch_mesh_state_worker(rank, size, route, state):
                 if state == "adopt_reentry":
                     assert adapter.adopt(model) is None
             else:
-                assert adapter.parallelize(model) is model
+                assert (
+                    adapter.parallelize(
+                        model, initialize=(lambda m: None) if state == "saved_callback" else None
+                    )
+                    is model
+                )
         except Exception as exc:
             error = (type(exc).__name__, str(exc))
     # Keep result collection independent of a failed placement/validation subgroup.
@@ -358,6 +450,11 @@ def _torch_mesh_state_worker(rank, size, route, state):
         if route == "native":
             if fields:
                 for mapping, previous in context_state:
+                    assert all(
+                        value.get("previous") == "original"
+                        for value in previous.values()
+                        if isinstance(value, dict) and value is not None
+                    )
                     assert mapping.keys() == previous.keys()
                     assert all(mapping[key] is value for key, value in previous.items())
                 assert adapter.context.parallel_metadata is context_state[0][0]
@@ -394,7 +491,18 @@ def _torch_mesh_state_worker(rank, size, route, state):
         for route in ("raw", "native")
         for state in ("prepared_fresh", "reentry", "mesh_policy")
     ]
-    + [("native", "marker_loss"), ("native", "adopted_fresh")]
+    + [
+        ("raw", "packed_override"),
+        ("raw", "plan_peer"),
+        ("native", "plan_peer"),
+        ("native", "replica_size"),
+        ("raw", "stage_peer"),
+        ("native", "stage_peer"),
+        ("native", "saved_callback"),
+        ("native", "axis_names"),
+        ("native", "marker_loss"),
+        ("native", "adopted_fresh"),
+    ]
     + [
         (route, state)
         for route in ("raw", "native")
@@ -407,12 +515,10 @@ def _torch_mesh_state_worker(rank, size, route, state):
 )
 @pytest.mark.timeout(180)
 def test_torch_mesh_placement_state_is_collective(bypass_cpu_workers, route, state):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_torch_mesh_state_worker, route, state)
 
 
 def _torch_mesh_validation_worker(rank, size, failure):
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     assert size == 2
     group = _mesh_group()
@@ -445,7 +551,10 @@ def _torch_mesh_validation_worker(rank, size, failure):
                 )
             )
     if rank == 0 and failure != "biased_rotation":
-        if failure == "wrong_shape":
+        if failure == "stale_pin":
+            with torch.no_grad():
+                layer.weight.add_(1)
+        elif failure == "wrong_shape":
             quantizer._native_weight_meta["source_shape"] = (30, 32)
         else:
             del quantizer._native_weight_codes
@@ -462,22 +571,27 @@ def _torch_mesh_validation_worker(rank, size, failure):
     dist.all_gather_object(errors, error)
     assert all(item is not None and item[0] == "ValueError" for item in errors), errors
     assert errors[0] == errors[1], errors
-    if failure == "biased_rotation":
-        assert "after bias addition" in errors[0][1]
+    diagnostic = {
+        "biased_rotation": "after bias addition",
+        "stale_pin": "source changed",
+        "wrong_shape": "does not match its physical weight geometry",
+        "missing_codes": "missing its code buffer",
+    }[failure]
+    assert diagnostic in errors[0][1]
     assert not hasattr(model, "_modelopt_bypass_torch_mesh")
     assert quantizer._native_weight_meta == metadata
     _assert_unchanged(model, snapshot)
 
 
-@pytest.mark.parametrize("failure", ["wrong_shape", "missing_codes", "biased_rotation"])
+@pytest.mark.parametrize(
+    "failure", ["wrong_shape", "missing_codes", "biased_rotation", "stale_pin"]
+)
 @pytest.mark.timeout(180)
 def test_raw_torch_mesh_validation_is_collective(bypass_cpu_workers, failure):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_torch_mesh_validation_worker, failure)
 
 
 def _input_alias_case(rank, size, route, sharing, mesh):
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     sequential = "sequential" in sharing
     colwise = sharing in ("input_sequential_colwise", "input_sequential_colwise_shared")
@@ -485,7 +599,11 @@ def _input_alias_case(rank, size, route, sharing, mesh):
     legacy = sharing == "input_legacy_reentry"
     prepared = sharing == "input_prepared_unplanned" or legacy
     retained = sharing in ("input_disabled_amax", "input_disabled_amax_single")
-    unplanned = sharing in ("input_unplanned", "input_unplanned_compatible")
+    unplanned = sharing in (
+        "input_unplanned",
+        "input_unplanned_compatible",
+        "input_unplanned_output",
+    )
     compatible = sharing in ("input_compatible", "input_field_compatible", "input_geometry")
     disabled = sharing in (
         "input_sequential_disabled",
@@ -604,6 +722,10 @@ def _input_alias_case(rank, size, route, sharing, mesh):
             assert first.input_quantizer is not second.input_quantizer
         else:
             second.input_quantizer = first.input_quantizer
+    if sharing == "input_unplanned_output":
+        first.output_quantizer = second.input_quantizer
+        first.input_quantizer = copy.deepcopy(second.input_quantizer)
+        first.output_quantizer.disable()
     if sharing == "input_sequential_colwise_shared":
         second.input_quantizer = first.input_quantizer[0]
     if sequential and sharing == "input_sequential_peer" and rank == 0:
@@ -629,8 +751,8 @@ def _input_alias_case(rank, size, route, sharing, mesh):
     snapshot = _snapshot(model)
     inputs = [(module, module.input_quantizer) for module in (first, second)]
     adapter = TransformersBypassAdapter(mesh)
-    adapter.context.parallel_metadata[id(model)] = {"previous": object()}
-    adapter.context.tp_quantizer_layouts[id(model)] = {"previous": object()}
+    adapter.context.parallel_metadata[id(model)] = {"previous": "original"}
+    adapter.context.tp_quantizer_layouts[id(model)] = {"previous": "original"}
     context_state = [
         (name, getattr(adapter.context, name), dict(getattr(adapter.context, name)))
         for name in ("parallel_metadata", "tp_quantizer_layouts")
@@ -656,6 +778,9 @@ def _input_alias_case(rank, size, route, sharing, mesh):
             assert all(current[name] is tensor for name, tensor in snapshot[0].items())
             assert all(module.forward == forward for module, forward in snapshot[3])
             assert not hasattr(first.input_quantizer, "_native_tp_activation_fields")
+            for name in (first_name, second_name):
+                key = name + ".input_quantizer._pre_quant_scale"
+                torch.testing.assert_close(current[key], snapshot[1][key], rtol=0, atol=0)
         if compatible:
             for module in (first, second):
                 assert isinstance(module.weight, DTensor)
@@ -679,6 +804,7 @@ def _input_alias_case(rank, size, route, sharing, mesh):
             assert getattr(adapter.context, name) is mapping
             assert mapping.keys() == previous.keys()
             assert all(mapping[key] is value for key, value in previous.items())
+            assert mapping[id(model)] == {"previous": "original"}
         if sharing == "input_prepared_unplanned":
             model.lm_head.input_quantizer = original_head_input
             assert first.input_quantizer is second.input_quantizer
@@ -691,8 +817,6 @@ def _input_alias_case(rank, size, route, sharing, mesh):
 
 def _torch_mesh_alias_worker(rank, size, route, sharing):
     # Native HF is optional; exercise its actual mesh manager and placement implementation.
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
-    from modelopt.torch.distill.plugins.transformers.parallel import validate_hf_tensor_parallelism
 
     assert size == 2
     planned_module = sharing in ("shared_module", "shared_module_peer", "shared_module_override")
@@ -759,6 +883,7 @@ def _torch_mesh_alias_worker(rank, size, route, sharing):
     if sharing != "shared_module_peer" and (sharing != "rank_local" or rank == 0):
         second.weight_quantizer._set_buffer("_amax", shared)
     if sharing == "shared_module_override":
+        # The optional HF override config is used only in this worker case.
         from transformers.distributed.configuration_utils import DistributedConfig
 
         model.config.distributed_config = DistributedConfig(
@@ -806,6 +931,9 @@ def _torch_mesh_alias_worker(rank, size, route, sharing):
         _assert_unchanged(model, snapshot)
     elif sharing == "compatible":
         assert errors == [None, None], errors
+        for layer in (first, second):
+            assert isinstance(layer.weight, DTensor)
+            assert tuple(layer.weight.to_local().shape) == (16, 32)
         assert first.weight_quantizer._amax is second.weight_quantizer._amax
         torch.testing.assert_close(
             first.weight_quantizer._amax, shared.narrow(0, rank * 16, 16), rtol=0, atol=0
@@ -870,6 +998,7 @@ def _torch_mesh_alias_worker(rank, size, route, sharing):
             "input_sequential_disabled_scale",
             "input_disabled_scale",
             "input_unplanned",
+            "input_unplanned_output",
             "input_unplanned_compatible",
         )
     ]
@@ -900,13 +1029,10 @@ def _torch_mesh_alias_worker(rank, size, route, sharing):
 )
 @pytest.mark.timeout(180)
 def test_shared_quantizer_fields_preflight(bypass_cpu_workers, route, sharing):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_torch_mesh_alias_worker, route, sharing)
 
 
 def _tied_static_weight_worker(rank, size, route, changed):
-    from modelopt.torch.distill._bypass_parallel import prepare_quantizer_partitions
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     assert size == 2
     mesh = (
@@ -952,8 +1078,11 @@ def _tied_static_weight_worker(rank, size, route, changed):
     adapter = TransformersBypassAdapter(mesh)
     with bounded_collectives(10):
         if changed:
-            with pytest.raises(ValueError, match="tied"):
+            with pytest.raises(ValueError, match="_global_amax") as refusal:
                 adapter.parallelize(model)
+            errors = [None] * size
+            dist.all_gather_object(errors, str(refusal.value))
+            assert errors[0] == errors[1]
             _assert_unchanged(model, snapshot)
         else:
             adapter.parallelize(model)
@@ -970,8 +1099,11 @@ def _tied_static_weight_worker(rank, size, route, changed):
             owner.global_amax = scalar.expand(64, 1).clone()
             owner.tie_member_quantizers()
         placed = _snapshot(model)
-        with bounded_collectives(10), pytest.raises(ValueError, match="tied"):
+        with bounded_collectives(10), pytest.raises(ValueError, match="_global_amax") as refusal:
             prepare_quantizer_partitions(model, adapter.context)
+        errors = [None] * size
+        dist.all_gather_object(errors, str(refusal.value))
+        assert errors[0] == errors[1]
         _assert_unchanged(model, placed)
 
 
@@ -979,12 +1111,10 @@ def _tied_static_weight_worker(rank, size, route, changed):
 @pytest.mark.parametrize("changed", [False, True])
 @pytest.mark.timeout(180)
 def test_tied_static_weight_placement(bypass_cpu_workers, route, changed):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_tied_static_weight_worker, route, changed)
 
 
 def _activation_state_resume_worker(rank, size, static):
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     assert size == 2
     mesh = _native_mesh()
@@ -1015,7 +1145,19 @@ def _activation_state_resume_worker(rank, size, static):
     fields = {name: getattr(quantizer, name).clone() for name in ("_amax", "_pre_quant_scale")}
     assert fields["_amax"].shape == ((4, 1) if static else (1, 1, 16))
     assert quantizer._native_tp_activation_layout == (32, rank, 2, 1)
-    shared = [mto.modelopt_state(model) if rank == 0 else None]
+    state = mto.modelopt_state(model)
+    mode = next(
+        mode
+        for _, mode in reversed(state["modelopt_state_dict"])
+        if "quantizer_state" in mode["metadata"]
+    )
+    descriptor = mode["metadata"]["quantizer_state"][
+        "model.layers.0.self_attn.o_proj.input_quantizer"
+    ]["_native_tp_activation_checkpoint"]
+    descriptors = [None] * size
+    dist.all_gather_object(descriptors, descriptor)
+    assert descriptors[0] == descriptors[1]
+    shared = [state if rank == 0 else None]
     dist.broadcast_object_list(shared, src=0)
     resumed = mto.restore_from_modelopt_state(_tiny_model(), shared[0])
     restored = resumed.model.layers[0].self_attn.o_proj.input_quantizer
@@ -1060,30 +1202,37 @@ def _activation_state_resume_worker(rank, size, static):
                     quantizer._native_tp_activation_checkpoint["fields"]["_amax"] = (2, 1)
             snapshot = _snapshot(candidate)
             adapter = TransformersBypassAdapter(mesh)
-            adapter.context.parallel_metadata[id(candidate)] = {"previous": object()}
-            adapter.context.tp_quantizer_layouts[id(candidate)] = {"previous": object()}
+            adapter.context.parallel_metadata[id(candidate)] = {"previous": "original"}
+            adapter.context.tp_quantizer_layouts[id(candidate)] = {"previous": "original"}
             context = [
                 (name, getattr(adapter.context, name), dict(getattr(adapter.context, name)))
                 for name in ("parallel_metadata", "tp_quantizer_layouts")
             ]
-            with bounded_collectives(10), pytest.raises(ValueError):
+            diagnostic = (
+                "Ambiguous static activation blocks"
+                if failure == "legacy"
+                else "checkpoint fields do not match their shapes"
+            )
+            with bounded_collectives(10), pytest.raises(ValueError, match=diagnostic) as refusal:
                 adapter.parallelize(candidate)
+            errors = [None] * size
+            dist.all_gather_object(errors, str(refusal.value))
+            assert errors[0] == errors[1]
             _assert_unchanged(candidate, snapshot)
             for name, mapping, previous in context:
                 assert getattr(adapter.context, name) is mapping
                 assert mapping == previous
+                assert mapping[id(candidate)] == {"previous": "original"}
 
 
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.timeout(180)
 def test_activation_runtime_state_resume(bypass_cpu_workers, static):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_activation_state_resume_worker, static)
 
 
 def _singleton_mesh_adoption_worker(rank, size):
     # Transformers is optional and workers import this module before the test's skip check.
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     groups = [dist.new_group([i], timeout=timedelta(seconds=10)) for i in range(size)]
     mesh = DeviceMesh.from_group(groups[rank], "cpu", mesh_dim_names=("tp",))
@@ -1104,5 +1253,4 @@ def _singleton_mesh_adoption_worker(rank, size):
 
 @pytest.mark.timeout(60)
 def test_singleton_mesh_adoption_requires_exact_prepared_mesh(bypass_cpu_workers):
-    pytest.importorskip("transformers", minversion="5.23")
     bypass_cpu_workers.run(_singleton_mesh_adoption_worker)
