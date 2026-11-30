@@ -646,7 +646,7 @@ def test_public_bypass_offloaded_nested_boundary_matches_resident(offload, tmp_p
         before = caller_state(refused, changed_target)
         # Forward reads real backing state while returning all owners to meta.
         outputs = [root(batches[0]).detach().clone() for root in (refused, changed_target)]
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="checkpoint identity"):
             mtd.bypass(
                 refused,
                 changed_target,

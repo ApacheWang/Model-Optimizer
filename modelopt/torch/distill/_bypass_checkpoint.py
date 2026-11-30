@@ -131,14 +131,20 @@ def _model_hash(model, *, buffers_only=False):
             state = {}
             if buffers_only:
                 state.update(
-                    (key, value) for key, value in module._buffers.items() if value is not None
+                    (key, value)
+                    for key, value in module._buffers.items()
+                    if value is not None and key not in module._non_persistent_buffers_set
                 )
+                if type(module).get_extra_state is not torch.nn.Module.get_extra_state:
+                    state["_extra_state"] = module.get_extra_state()
             else:
                 module._save_to_state_dict(state, prefix="", keep_vars=True)
             state.update(
                 ("_non_persistent_buffer." + key, value)
                 for key, value in module._buffers.items()
-                if key in module._non_persistent_buffers_set and value is not None
+                if not buffers_only
+                and key in module._non_persistent_buffers_set
+                and value is not None
             )
             for local_name, value in state.items():
                 digest.update(str((name, local_name)).encode())
@@ -217,7 +223,7 @@ def _semantic_config(value):
     return value
 
 
-def _batch_hash(batch):
+def _batch_hash(batch, *, ordered=False):
     digest = hashlib.sha256()
 
     def update(value):
@@ -226,7 +232,10 @@ def _batch_hash(batch):
             _tensor_hash(digest, value)
         elif isinstance(value, dict):
             digest.update(str(("dict", len(value))).encode())
-            for key in sorted(value, key=lambda key: (type(key).__name__, str(key))):
+            keys = (
+                value if ordered else sorted(value, key=lambda key: (type(key).__name__, str(key)))
+            )
+            for key in keys:
                 update(key)
                 update(value[key])
         elif isinstance(value, (tuple, list)):
@@ -250,7 +259,7 @@ def _data_identity(loader, max_batches):
         count = min(length, max_batches)
         digest = hashlib.sha256(str(length).encode())
         for index in range(count):
-            digest.update(_batch_hash(loader[index]).encode())
+            digest.update(_batch_hash(loader[index], ordered=True).encode())
         return {
             "kind": "sequence",
             "length": length,
@@ -458,11 +467,13 @@ class BypassCheckpoint(_CheckpointRanks):
         root = Path(self.directory)
         state, error = None, None
         try:
-            # Frozen parameters alone do not make a teacher immutable: custom
-            # forward methods may advance registered (also nonpersistent) buffers.
-            # Such teachers cannot resume from an identity-only checkpoint.
+            # Persistent execution state must remain immutable when it is not
+            # restored here. Derived nonpersistent caches (e.g. RoPE frequencies)
+            # may refresh during forward; the full startup identity still binds them.
             if _model_hash(self.teacher, buffers_only=True) != self.teacher_buffers:
-                raise ValueError("Bypass checkpoint teacher buffers changed during training")
+                raise ValueError(
+                    "Bypass checkpoint teacher persistent buffers or extra state changed during training"
+                )
             state = {
                 "step": step,
                 "fields": {name: value.detach().cpu() for name, value in fields.items()},

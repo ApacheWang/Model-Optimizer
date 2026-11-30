@@ -136,7 +136,7 @@ class _BypassRunner:
                 saved, _ = self.adapter.snapshot_inputs((batch,), {})
                 window.append(saved[0])
                 if self.checkpoint is not None and self.sequence_data:
-                    self.consumed_digest.update(_batch_hash(saved[0]).encode())
+                    self.consumed_digest.update(_batch_hash(saved[0], ordered=True).encode())
                 self.consumed_batches += 1
         except StopIteration:
             error = "Bypass data exhausted; provide unique samples for every update"
@@ -188,7 +188,7 @@ class _BypassRunner:
             if self.sequence_data:
                 position["prefix_sha256"] = self.consumed_digest.hexdigest()
                 position["next_batch_hash"] = (
-                    _batch_hash(dataloader[self.consumed_batches])
+                    _batch_hash(dataloader[self.consumed_batches], ordered=True)
                     if self.consumed_batches < len(dataloader)
                     else None
                 )
@@ -224,13 +224,13 @@ class _BypassRunner:
                 digest = hashlib.sha256()
                 batches = iter(dataloader)
                 for _ in range(count):
-                    digest.update(_batch_hash(next(batches)).encode())
+                    digest.update(_batch_hash(next(batches), ordered=True).encode())
                 if digest.hexdigest() != position["prefix_sha256"]:
                     raise ValueError("Bypass consumed sample order or content changed")
                 following = next(batches, None)
-                if (_batch_hash(following) if following is not None else None) != position[
-                    "next_batch_hash"
-                ]:
+                if (
+                    _batch_hash(following, ordered=True) if following is not None else None
+                ) != position["next_batch_hash"]:
                     raise ValueError("Bypass next sample order or content changed")
                 self.consumed_digest = digest
                 # Lookahead can consume RNG; rebuild the cursor before restoring saved RNG.
