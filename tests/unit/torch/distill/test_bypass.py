@@ -18,13 +18,17 @@
 import pytest
 import torch
 
-from modelopt.torch.distill._bypass_capture import _MSE_CHUNK_ELEMENTS, mse_statistics
+from modelopt.torch.distill import BypassConfig
+from modelopt.torch.distill._bypass_capture import (
+    _MSE_CHUNK_ELEMENTS,
+    ModuleBypassAdapter,
+    mse_statistics,
+)
+from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
+
 
 
 def test_lion_conflicting_gradients_and_effective_schedule():
-    from modelopt.torch.distill import BypassConfig
-    from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
-
     parameter = torch.nn.Parameter(torch.tensor([1.0, -1.0]))
     optimizer = Lion([parameter], lr=0.001)
     parameter.grad = torch.tensor([2.0, -4.0])
@@ -40,6 +44,18 @@ def test_lion_conflicting_gradients_and_effective_schedule():
     config = BypassConfig(num_steps=23, max_lr=0.001, warmup_fraction=0.1)
     for step, expected in {1: 0.001 / 3, 2: 0.002 / 3, 3: 0.001, 13: 0.0005, 23: 0.0}.items():
         assert learning_rate(config, step) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
+def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_name):
+    batch = {"input_ids": None, "inputs_embeds": None, "cache_position": torch.arange(3)}
+    batch[input_name] = torch.randn(2, 3, 4)
+    adapter = ModuleBypassAdapter()
+    assert adapter.batch_size(batch) == 2
+    adapter.validate_batch(batch, BypassConfig(sequence_length=3))
+    with pytest.raises(ValueError, match="sequence_length"):
+        adapter.validate_batch(batch, BypassConfig(sequence_length=4))
+    assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
 
 
 @pytest.mark.parametrize("chunk_elements", [1 << 16, 1 << 24])
