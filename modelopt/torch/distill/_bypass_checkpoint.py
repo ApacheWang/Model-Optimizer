@@ -681,7 +681,7 @@ class BypassCheckpoint(_CheckpointRanks):
                 identities[str(self.rank)], sort_keys=True
             ) != json.dumps(self.identity, sort_keys=True):
                 raise ValueError(
-                    "Bypass checkpoint input, topology, CUDA device scope or configuration identity differs."
+                    "Bypass checkpoint identity differs for input, topology, CUDA device scope or configuration."
                 )
             if set(manifest["shards"]) != {f"rank-{rank}.pt" for rank in range(self.size)}:
                 raise ValueError("Bypass checkpoint does not contain every rank.")
