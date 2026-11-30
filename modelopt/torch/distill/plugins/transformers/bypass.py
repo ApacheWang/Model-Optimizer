@@ -17,8 +17,9 @@
 
 import importlib
 import inspect
+import sys
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 
@@ -706,6 +707,8 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         from modelopt.torch.quantization.plugins import huggingface as hf_quantization
         from modelopt.torch.quantization.repair_partition import requires_full_context_activations
 
+        from .context_parallel import _ring_sdpa_backends
+
         models = [model for model in (teacher, self.student) if model is not None]
         for model in models:
             facts = self._facts(model)
@@ -719,16 +722,20 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             config = model.config.get_text_config()
             if (
                 not facts.spec.causal_context_parallel
-                or not getattr(model, "supports_context_parallel", False)
+                or inspect.getattr_static(model, "supports_context_parallel", None) is None
+                or not model.supports_context_parallel
                 or config._attn_implementation != "sdpa"
                 or not getattr(config, "is_causal", True)
                 or any(
                     not getattr(reference(), "is_causal", True) for reference in facts.attentions
                 )
-                or next(
-                    parameter for module in owners for parameter in module.parameters(recurse=False)
-                ).dtype
-                not in (torch.float16, torch.bfloat16)
+                or not _ring_sdpa_backends()
+                or any(
+                    parameter.dtype not in (torch.float16, torch.bfloat16)
+                    for reference in facts.attentions
+                    for parameter in reference().parameters()
+                    if parameter.is_floating_point()
+                )
                 or requires_full_context_activations(model, modules=owners)
                 or _document_dependent_positions(model)
                 # Fused P-QDQ attention bypasses the SDPA interface intercepted by native CP.
@@ -792,6 +799,25 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
     def _causal_attention(module, args, kwargs):
         return args, {**kwargs, "attention_mask": None, "is_causal": True}
 
+    @contextmanager
+    def _native_attention_stack(self):
+        stack = ExitStack()
+        try:
+            yield stack
+        finally:
+            primary = sys.exc_info()
+            error = None
+            try:
+                stack.__exit__(*primary)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            try:
+                self._synchronize_error(error)
+            except ValueError as exc:
+                if primary[1] is None:
+                    raise
+                primary[1].add_note(f"Native CP teardown also failed: {exc}")
+
     def _document_teacher(self, teacher, units, document, consume):
         from ..._bypass_parallel import _all_rank_max, _size
         from .context_parallel import (
@@ -832,7 +858,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             return super().teacher_microbatch(teacher, units, prepared, consume)
         assert inputs is not None
         tokens, positions = inputs
-        with ExitStack() as stack:
+        with self._native_attention_stack() as stack:
             error = None
             try:
                 layout = CPSequenceLayout(cp, tokens.shape[1], device=tokens.device)

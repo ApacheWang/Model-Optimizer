@@ -211,7 +211,6 @@ def _context_preflight_worker(rank, size, failure):
     unrelated = object()
     previous = {**handlers, unrelated: object()}
     previous_entries = previous.copy()
-    dispatcher._custom_op_handlers = previous
     config = LlamaConfig(
         vocab_size=32,
         hidden_size=16,
@@ -241,6 +240,7 @@ def _context_preflight_worker(rank, size, failure):
         assert native._cp_options.enable_load_balance == balance
         assert _ACTIVE_LAYOUT.get() is None
 
+    dispatcher._custom_op_handlers = previous
     try:
         with bounded_collectives(10), patch.object(dist, "all_gather_object", observed_gather):
             if failure in ("RuntimeError", "AttributeError"):
@@ -270,6 +270,20 @@ def _context_preflight_worker(rank, size, failure):
                 )
                 assert len(forwards) == 1
                 assert not objects
+            elif failure == "teardown":
+
+                def fail_disable():
+                    disable()
+                    if rank:
+                        raise OSError("rank-local teardown failure")
+
+                with (
+                    patch.object(native, "_disable_cp_dtensor_dispatcher", fail_disable),
+                    patch.object(teacher, "forward", return_value=None),
+                    pytest.raises(ValueError, match="rank-local teardown failure"),
+                ):
+                    adapter._document_teacher(teacher, [], batch, lambda *_: None)
+                restored()
             elif failure == "setup":
                 enable = native._enable_cp_dtensor_dispatcher
 
@@ -367,6 +381,7 @@ def _context_preflight_worker(rank, size, failure):
                 original = OSError("stop before CPU attention compute")
 
                 def inspect_scope(*_):
+                    assert not torch.backends.cuda.math_sdp_enabled()
                     assert text._forward_pre_hooks
                     assert not teacher.vision.self_attn._forward_pre_hooks
                     raise original
@@ -424,6 +439,7 @@ def _context_preflight_worker(rank, size, failure):
         "scope",
         "cleanup",
         "body_cleanup",
+        "teardown",
         "mask_allocation",
     ],
 )
@@ -2572,9 +2588,22 @@ def test_native_context_dict_attention_mask_uses_fallback():
     with pytest.raises(ValueError, match="Native CP"):
         adapter._cp_inputs(model, batch)
 
+    batch.pop("attention_mask")
+    with sdpa_kernel(SDPBackend.MATH), pytest.raises(ValueError, match="full-context"):
+        adapter._cp_inputs(model, batch)
+    adapter.student = copy.deepcopy(model)
+    for candidate in (model, adapter.student):
+        projection = candidate.model.layers[0].self_attn.k_proj
+        projection.float()
+        with pytest.raises(ValueError, match="full-context"):
+            adapter._cp_inputs(model, batch)
+        projection.bfloat16()
+    model.model.embed_tokens.float()
+    adapter._cp_inputs(model, batch)
+
 
 @contextmanager
-def _native_attention_calls(native):
+def _native_attention_calls(native, *, optional=False):
     counts = {"forward": 0, "backward": 0}
 
     def observe(function, direction):
@@ -2590,6 +2619,8 @@ def _native_attention_calls(native):
         for backend in ("flash", "efficient", "cudnn"):
             for suffix, direction in (("", "forward"), ("_backward", "backward")):
                 name = f"_scaled_dot_product_ring_{backend}_attention{suffix}"
+                if optional and not hasattr(native, name):
+                    continue
                 stack.enter_context(
                     patch.object(native, name, observe(getattr(native, name), direction))
                 )
@@ -2599,7 +2630,14 @@ def _native_attention_calls(native):
 @contextmanager
 def _context_p_attention_calls():
     from modelopt.torch.kernels.common.attention import triton_fa
+    from modelopt.torch.quantization.plugins import huggingface as hf_quantization
     from modelopt.torch.quantization.plugins.huggingface import _QuantAttention
+
+    kernel = hf_quantization.triton_attention_forward
+
+    def checked_kernel(*args, **kwargs):
+        assert kwargs["p_qdq_amax"] == 3.0
+        return kernel(*args, **kwargs)
 
     counts = {"forward": 0, "replay_forward": 0, "backward": 0}
     original = _QuantAttention._triton_qdq_attention
@@ -2621,6 +2659,7 @@ def _context_p_attention_calls():
         return result
 
     with (
+        patch.object(hf_quantization, "triton_attention_forward", checked_kernel),
         patch.object(_QuantAttention, "_triton_qdq_attention", delegated),
         patch.object(triton_fa._Attention, "backward", staticmethod(delegated_backward)),
     ):
@@ -2727,7 +2766,12 @@ def _context_worker(rank, size, fallback, output_dir=None, source=None):
     assert mesh["cp"].size() == 2 and mesh["dp"].size() == dp_size
     if qualification and torch.cuda.device_count() == 2:
         assert (dp_size, mesh["cp"].size()) == (1, 2)
-    native = import_module("torch.distributed.tensor.experimental._context_parallel._attention")
+    try:
+        native = import_module("torch.distributed.tensor.experimental._context_parallel._attention")
+    except ImportError:
+        if not fallback:
+            raise
+        native = None
     probe = (
         _context_sdpa_probe(mesh["cp"], length, native) if qualification and not fallback else None
     )
@@ -2885,7 +2929,7 @@ def _context_worker(rank, size, fallback, output_dir=None, source=None):
     Lion.step = observed_step
     try:
         with ExitStack() as stack:
-            calls = stack.enter_context(_native_attention_calls(native))
+            calls = stack.enter_context(_native_attention_calls(native, optional=fallback))
             if case == "loss_mask":
                 stack.enter_context(
                     patch.object(DistributedBypassRuntime, "record", observed_record)
@@ -3036,7 +3080,9 @@ def _context_worker(rank, size, fallback, output_dir=None, source=None):
             "transformers": version("transformers"),
             "native_attention_sha256": hashlib.sha256(
                 Path(native.__file__).read_bytes()
-            ).hexdigest(),
+            ).hexdigest()
+            if native is not None
+            else None,
             "case": case,
             "valid_length": length,
             "padded_length": layout.padded_length if not fallback else length,
@@ -3095,13 +3141,14 @@ def test_native_context_and_replicated_fallback_match_reference(native_workers, 
 def test_context_attention_and_policy_fallback_qualification(
     need_2_gpus, dist_workers, tmp_path, capsys, case
 ):
-    # The dedicated nox bypass GPU lane pins stable Transformers 5.23 for this integration.
-    pytest.importorskip("transformers", minversion="5.23")
-    native = pytest.importorskip(
-        "torch.distributed.tensor.experimental._context_parallel._attention"
-    )
-    if not hasattr(native, "_ContextParallel"):
-        pytest.skip("Native CP needs Torch's scoped module-wrapper attention API")
+    if torch.cuda.device_count() % 2:
+        pytest.skip("CP qualification needs an even number of visible GPUs")
+    if case == "native":
+        native = pytest.importorskip(
+            "torch.distributed.tensor.experimental._context_parallel._attention"
+        )
+        if not hasattr(native, "_ContextParallel"):
+            pytest.skip("Native CP needs Torch's scoped module-wrapper attention API")
     root = Path(__file__).resolve().parents[5]
     paths = [
         "modelopt/torch/distill/plugins/transformers/bypass.py",
