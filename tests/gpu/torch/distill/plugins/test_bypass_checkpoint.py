@@ -53,6 +53,105 @@ from modelopt.torch.quantization.qtensor import FP8QTensor, QTensorWrapper
 from modelopt.torch.quantization.utils.native_weight import pin_native_weight
 
 
+def test_quantizer_backward_settings_bind_checkpoint_identity(tmp_path):
+    quantizer = mtq.nn.TensorQuantizer(mtq.QuantizerAttributeConfig(num_bits=8, axis=None))
+    quantizer.amax = torch.tensor(1.0)
+    identical = copy.deepcopy(quantizer)
+    assert _model_hash(identical) == _model_hash(quantizer)
+    identical._pass_through_bwd = not quantizer._pass_through_bwd
+    assert identical.extra_repr() == quantizer.extra_repr()
+    assert _model_hash(identical) != _model_hash(quantizer)
+    config = mtd.BypassConfig(num_steps=1, checkpoint_dir=str(tmp_path))
+    teacher, batches = torch.nn.Identity(), [torch.ones(1, 1)]
+    original = BypassCheckpoint(quantizer, teacher, config, dataloader=batches, devices=[])
+    original.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
+    assert original.load(str(tmp_path))[0] == 1
+    changed = BypassCheckpoint(identical, teacher, config, dataloader=batches, devices=[])
+    with pytest.raises(ValueError, match="identity"):
+        changed.load(str(tmp_path))
+
+
+def test_checkpoint_binds_selected_integration_version(tmp_path):
+    # Optional HF integration is needed only for this positive adapter-contract case.
+    pytest.importorskip("transformers")
+    from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
+
+    student, teacher = torch.nn.Linear(1, 1), torch.nn.Identity()
+    config = mtd.BypassConfig(num_steps=1, checkpoint_dir=str(tmp_path))
+    kwargs = {
+        "dataloader": [torch.ones(1, 1)],
+        "devices": [],
+        "dependencies": TransformersBypassAdapter._checkpoint_dependencies,
+    }
+    with mock.patch.object(checkpoint_module, "version", return_value="5.23.0"):
+        original = BypassCheckpoint(student, teacher, config, **kwargs)
+    assert original.identity["runtime"]["transformers"] == "5.23.0"
+    original.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
+    assert original.load(str(tmp_path))[0] == 1
+    with mock.patch.object(checkpoint_module, "version", return_value="5.23.1"):
+        changed = BypassCheckpoint(student, teacher, config, **kwargs)
+    with pytest.raises(ValueError, match="identity"):
+        changed.load(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "change", ["pending", "alias_pending", "mismatch", "beyond", "negative", "bool"]
+)
+def test_checkpoint_generation_admission(tmp_path, change):
+    student = torch.nn.Linear(1, 1)
+    teacher, batches = copy.deepcopy(student), [torch.ones(1, 1)]
+    config = mtd.BypassConfig(
+        num_steps=2, global_batch_size=2, sequence_length=3, checkpoint_dir=str(tmp_path)
+    )
+    checkpoint = BypassCheckpoint(student, teacher, config, dataloader=batches, devices=[])
+    checkpoint.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
+    generation, state = _committed(tmp_path)
+    source = generation
+    if change in ("pending", "alias_pending"):
+        source = tmp_path / ".pending-unpublished"
+        shutil.copytree(generation, source)
+        if change == "alias_pending":
+            alias = tmp_path / "generation-alias"
+            alias.symlink_to(source, target_is_directory=True)
+            source = alias
+    else:
+        manifest_path = generation / "COMMITTED.json"
+        manifest = json.loads(manifest_path.read_text())
+        step = {"mismatch": 2, "beyond": 3, "negative": -1, "bool": True}[change]
+        manifest["step"] = step
+        if change != "mismatch":
+            state["step"] = step
+            shard = generation / "rank-0.pt"
+            torch.save(state, shard)
+            manifest["shards"][shard.name] = checkpoint_module._file_hash(shard)
+        manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"pending|step"):
+        checkpoint.load(str(source))
+    if change in ("pending", "alias_pending"):
+        assert checkpoint.load(str(tmp_path))[0] == 1
+
+
+def test_checkpoint_generation_is_private_with_shared_parent(tmp_path):
+    student = torch.nn.Linear(1, 1)
+    teacher, batches = copy.deepcopy(student), [torch.ones(1, 1)]
+    checkpoint = BypassCheckpoint(
+        student,
+        teacher,
+        mtd.BypassConfig(
+            num_steps=1, global_batch_size=2, sequence_length=3, checkpoint_dir=str(tmp_path)
+        ),
+        dataloader=batches,
+        devices=[],
+    )
+    previous = os.umask(0o022)
+    try:
+        checkpoint.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
+    finally:
+        os.umask(previous)
+    generation, _ = _committed(tmp_path)
+    assert generation.stat().st_mode & 0o077 == 0
+
+
 class _Gain(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -342,9 +441,13 @@ def test_checkpoint_first_save_syncs_new_ancestor_entries(tmp_path, retry):
     assert checkpoint.load(str(root))[0] == 1
 
 
-def test_generic_checkpoint_does_not_require_transformers_for_teacher_metadata(tmp_path):
-    student, teacher, batches = bypass_problem()
-    teacher.config = SimpleNamespace(model_type="custom_generic_teacher")
+@pytest.mark.parametrize("role", ["student", "teacher"])
+def test_generic_checkpoint_does_not_require_transformers_for_teacher_metadata(tmp_path, role):
+    student = torch.nn.Linear(1, 1)
+    teacher, batches = copy.deepcopy(student), [torch.ones(1, 1)]
+    (student if role == "student" else teacher).config = SimpleNamespace(
+        model_type="custom_generic_model"
+    )
     config = mtd.BypassConfig(
         num_steps=1, global_batch_size=2, sequence_length=3, checkpoint_dir=str(tmp_path)
     )
@@ -835,6 +938,13 @@ def test_bypass_resume_matches_uninterrupted(tmp_path, monkeypatch, caplog, stat
             def __len__(self):
                 return 1_000_000
 
+            def __iter__(self):
+                for index in range(len(self)):
+                    random.random()
+                    np.random.random()
+                    torch.rand(())
+                    yield self[index]
+
             def __getitem__(self, index):
                 if index >= 9:
                     raise OSError("Unneeded lazy dataset tail was accessed")
@@ -1031,7 +1141,7 @@ def _distributed_resume_case(rank, size, directory, failure):
         with (
             bounded_collectives(10),
             mock.patch.object(target, name, fail_local),
-            pytest.raises(ValueError),
+            pytest.raises(ValueError, match="Simulated rank-local resume allocation failure"),
         ):
             mtd.bypass(
                 candidate,
@@ -1040,6 +1150,9 @@ def _distributed_resume_case(rank, size, directory, failure):
                 {**recipe, "resume_from": str(root / "resumed")},
                 device_mesh=mesh,
             )
+        reached = [None] * size
+        torch.distributed.all_gather_object(reached, failed, group=mesh.get_group())
+        assert reached[1] is True, (failure, reached)
         _equal(candidate.state_dict(), before)
         _equal(_rng_state([]), caller_rng)
         return

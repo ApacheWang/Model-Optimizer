@@ -154,6 +154,15 @@ def _model_hash(model, *, buffers_only=False):
                 else:
                     digest.update(_batch_hash(value).encode())
             if not buffers_only:
+                if isinstance(module, TensorQuantizer):
+                    settings = module.attribute_config_from_modelopt_state(
+                        module.get_modelopt_state(properties_only=True)
+                    )
+                    # Calibration objects are not execution configuration. Their
+                    # live collection flags are bound separately below.
+                    settings.pop("calibrator", None)
+                    settings.update(if_quant=module._if_quant, if_calib=module._if_calib)
+                    digest.update(_batch_hash(_semantic_config(settings)).encode())
                 # Ordinary options are not always present in extra_repr (e.g. MHA
                 # num_heads). Bind public scalars without serializing arbitrary objects.
                 scalar = (str, int, float, bool, torch.dtype, type(None))
@@ -386,15 +395,23 @@ class _CheckpointRanks:
 
 
 class BypassCheckpoint(_CheckpointRanks):
-    """Commit every rank's auxiliary state before retiring the prior generation."""
+    """Commit every rank's auxiliary state before retiring the prior generation.
 
-    def __init__(self, student, teacher, config, runtime=None, *, dataloader, devices):
+    Persistent teacher execution state must remain immutable. Nonpersistent buffers
+    must be derived caches; mutable semantic state belongs in persistent buffers
+    or extra state so save-time admission can reject an unsupported teacher.
+    """
+
+    def __init__(
+        self, student, teacher, config, runtime=None, *, dataloader, devices, dependencies=()
+    ):
         """Bind committed state to immutable inputs, the recipe and realized owners."""
         super().__init__(
             runtime.checkpoint_group() if runtime is not None else None,
             distributed=runtime is not None,
         )
         self.directory = config.checkpoint_dir
+        self.num_steps = config.num_steps
         self.identity = None
         error = None
         try:
@@ -450,8 +467,8 @@ class BypassCheckpoint(_CheckpointRanks):
                     "deterministic": torch.are_deterministic_algorithms_enabled(),
                 },
             }
-            if getattr(getattr(student, "config", None), "model_type", None):
-                self.identity["runtime"]["transformers"] = version("transformers")
+            for dependency in dependencies:
+                self.identity["runtime"][dependency] = version(dependency)
             # Fail before training on unsupported leaves and compare the exact
             # representation written to every JSON receipt on the first save.
             self.identity = json.loads(json.dumps(self.identity, allow_nan=False))
@@ -530,7 +547,7 @@ class BypassCheckpoint(_CheckpointRanks):
                         "Checkpoint directory contains another or newer run; resume it or choose a new directory"
                     )
             name = f"step-{step:06d}-{uuid.uuid4().hex}"
-            (root / (".pending-" + name)).mkdir()
+            (root / (".pending-" + name)).mkdir(mode=0o700)
             return name
 
         name = self._coordinate(begin)
@@ -641,12 +658,14 @@ class BypassCheckpoint(_CheckpointRanks):
         """
 
         def resolve():
-            root = Path(directory)
+            root = Path(directory).resolve()
             if (root / "latest").is_file():
                 name = (root / "latest").read_text().strip()
                 if name in {"", ".", ".."} or Path(name).name != name:
                     raise ValueError("Invalid Bypass checkpoint latest pointer.")
-                root = root / name
+                root = (root / name).resolve()
+            if root.name.startswith(".pending-"):
+                raise ValueError("Cannot resume an unpublished pending checkpoint generation.")
             if not (root / "COMMITTED.json").is_file():
                 raise ValueError("Bypass checkpoint generation is incomplete.")
             return str(root)
@@ -670,6 +689,14 @@ class BypassCheckpoint(_CheckpointRanks):
             if _file_hash(shard) != manifest["shards"][shard.name]:
                 raise ValueError("Bypass checkpoint shard failed integrity validation.")
             state = torch.load(shard, map_location="cpu", weights_only=True)
+            step = manifest["step"]
+            if (
+                type(step) is not int
+                or not 0 <= step <= self.num_steps
+                or type(state.get("step")) is not int
+                or state["step"] != step
+            ):
+                raise ValueError("Checkpoint manifest/shard step differs or is outside the recipe.")
         except Exception as exc:
             error = f"rank {self.rank}: {type(exc).__name__}: {exc}"
         errors = [value for value in self._gather(error) if value is not None]

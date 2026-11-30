@@ -359,6 +359,7 @@ class _BypassRunner:
                 self.runtime,
                 dataloader=train_dataloader,
                 devices=devices,
+                dependencies=getattr(self.adapter, "_checkpoint_dependencies", ()),
             )
             if self.config.resume_from is not None:
                 start, saved = self.checkpoint.load(self.config.resume_from)
