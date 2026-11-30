@@ -1592,6 +1592,11 @@ def test_composite_reader_preserves_active_writer(bypass_cpu_workers):
     bypass_cpu_workers.run(_nested_writer_read_worker)
 
 
+def _assert_cp_token_owners(peer_masks, valid_mask):
+    owners = torch.stack(peer_masks).sum(0)
+    torch.testing.assert_close(owners, valid_mask.to(torch.int64), rtol=0, atol=0)
+
+
 def _flat_expert_mask_worker(rank, size):
     from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
@@ -1608,6 +1613,10 @@ def _flat_expert_mask_worker(rank, size):
     expected = torch.zeros_like(mask)
     expected[:, rank * 2 : rank * 2 + 2] = mask[:, rank * 2 : rank * 2 + 2]
     torch.testing.assert_close(actual, expected.flatten())
+    local = actual.reshape_as(mask).to(torch.int32)
+    peer_masks = [torch.empty_like(local) for _ in range(size)]
+    dist.all_gather(peer_masks, local, group=mesh.get_group())
+    _assert_cp_token_owners(peer_masks, mask)
 
 
 def test_replicated_cp_flat_expert_validity(bypass_cpu_workers):
@@ -2960,8 +2969,7 @@ def _context_worker(rank, size, fallback, output_dir=None, source=None):
                     )
                 torch.testing.assert_close(mask, owned_mask, rtol=0, atol=0)
                 assert mask.sum().item() == (2 if mesh["cp"].get_local_rank() == 0 else 3)
-                owners = torch.stack(peer_masks).sum(0)[index]
-                torch.testing.assert_close(owners, expected_mask.to(torch.int32), rtol=0, atol=0)
+            _assert_cp_token_owners(peer_masks, expected_mask.expand(len(actual_masks), -1, -1))
             validity_receipt = {
                 "effective_valid_tokens_per_sample": 5,
                 "effective_valid_elements_per_sample": 5 * config.hidden_size,
