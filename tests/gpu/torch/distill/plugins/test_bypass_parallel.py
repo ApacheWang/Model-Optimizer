@@ -803,7 +803,10 @@ def _functional_child_worker(rank, size, route):
         inputs = torch.randn(2, 4, 6)
         fully_shard(parent.conv1d, mesh=mesh, reshard_after_forward=True)
     expected_shape = tuple(reference.conv1d.weight.shape)
-    install_functional_fsdp_calls(model)
+    if route == "native-adopted":
+        assert parent.__dict__.get("forward") is not original_forward
+    else:
+        install_functional_fsdp_calls(model)
     forward = parent.forward
     install_functional_fsdp_calls(model)
     if route == "native-default":
@@ -1290,6 +1293,10 @@ def _validation_refusal_worker(rank, size, problem):
             )
         if problem == "train_advance":
             assert "injected training reader failure" in str(refusal.value)
+        if problem in ("train_mask", "validation_mask"):
+            assert "Bypass loss mask must match the original batch's sample dimension" in str(
+                refusal.value
+            )
         if problem == "finalization_format":
             assert "native IQ format changed during repair" in str(refusal.value)
             assert bool(mutations) == (rank == 1)
@@ -1440,7 +1447,6 @@ def _native_packed_tp_worker(rank, size, format_name, style):
     # The native HF TP interface is optional and requires Transformers 5.23.
     from modelopt.torch.distill.plugins.transformers.parallel import (
         apply_hf_tensor_parallelism,
-        torch_mesh_context,
         validate_hf_tensor_parallelism,
     )
 
@@ -2100,7 +2106,9 @@ def test_native_context_combines_cp_and_data_replicas(bypass_cpu_workers):
     bypass_cpu_workers.run(_native_context_replica_worker)
 
 
-def test_padded_document_retains_forward_context():
+@pytest.mark.parametrize("input_name", ["input_ids", "inputs_embeds"])
+@pytest.mark.parametrize("mask_shape", [(1,), (1, 4), None])
+def test_padded_document_retains_forward_context(input_name, mask_shape):
     # Optional HF-backed helper import follows the test's integration admission.
     pytest.importorskip("transformers", minversion="5.23")
     from modelopt.torch.distill.plugins.transformers.packing import empty_document_batch
@@ -2119,6 +2127,22 @@ def test_padded_document_retains_forward_context():
         assert padded[name] is batch[name]
     assert not padded["valid_mask"].any() and not padded["loss_mask"].any()
     assert batch["valid_mask"].any() and batch["loss_mask"].any()
+    if input_name == "inputs_embeds":
+        batch["inputs_embeds"] = torch.randn(1, 4, 8)
+        del batch["input_ids"]
+    if mask_shape is None:
+        batch.pop("valid_mask")
+    else:
+        batch["valid_mask"] = torch.ones(mask_shape, dtype=torch.bool)
+    batch["loss_mask"] = None
+    padded = empty_document_batch(batch)
+    expected_shape = (1, 4) if mask_shape is None else mask_shape
+    assert padded["valid_mask"].shape == expected_shape
+    assert padded["loss_mask"] is None
+    prediction = torch.randn(*expected_shape, 8, requires_grad=True)
+    loss, count = mse_statistics(prediction, torch.ones_like(prediction), padded["valid_mask"])
+    loss.backward()
+    assert loss == count == 0 and not prediction.grad.any()
 
 
 def _torch_mesh_axis_order_worker(rank, size, axes, accepted):
@@ -2156,3 +2180,5 @@ def test_native_tp_output_registry_aliases():
         assert outputs["0"] == Shard(-1)
     with pytest.raises(ValueError, match="Unregistered native TP style"):
         _tp_output_layouts(model, {"0": "bypass_unregistered_style"})
+    for style in ("replicate", "replicated_with_grad_allreduce"):
+        assert isinstance(_tp_output_layouts(model, {"0": style})["0"], str)
