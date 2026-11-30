@@ -199,7 +199,7 @@ class _BypassRunner:
                 statistics = self._measure(validation_dataloader, training=False)
                 _LOG.info(
                     "Bypass final validation mse=%s",
-                    {n: (e / c).item() for n, (e, c) in statistics.items()},
+                    {n: (e / c).item() if c.item() else None for n, (e, c) in statistics.items()},
                 )
             return self.student
         except BaseException as exc:

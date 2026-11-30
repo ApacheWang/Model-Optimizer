@@ -320,10 +320,13 @@ class ModuleBypassAdapter:
 
     def snapshot_inputs(self, args, kwargs):
         """Snapshot before teacher in-place updates, retaining native communication handles."""
+        tensors = {}
 
         def snapshot(value):
             if isinstance(value, torch.Tensor):
-                return value.detach().clone()
+                if id(value) not in tensors:
+                    tensors[id(value)] = value.detach().clone()
+                return tensors[id(value)]
             if isinstance(
                 value, (torch.distributed.ProcessGroup, torch.distributed.device_mesh.DeviceMesh)
             ):
@@ -463,7 +466,11 @@ class ModuleBypassAdapter:
                 args = (*args[:index], False, *args[index + 1 :])
             elif parameters["use_cache"].kind == inspect.Parameter.POSITIONAL_ONLY:
                 bound = signature.bind(*args, **kwargs)
-                bound.apply_defaults()
+                for name, parameter in parameters.items():
+                    if name == "use_cache":
+                        break
+                    if name not in bound.arguments:
+                        bound.arguments[name] = parameter.default
                 bound.arguments["use_cache"] = False
                 args, kwargs = bound.args, bound.kwargs
             else:
