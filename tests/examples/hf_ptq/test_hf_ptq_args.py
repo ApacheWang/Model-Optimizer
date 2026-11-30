@@ -796,6 +796,19 @@ def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
 
 
+@pytest.mark.parametrize("world_size", ["1", "2"])
+def test_kld_eval_refuses_only_a_multi_process_launch(monkeypatch, world_size):
+    # Slurm sets RANK and WORLD_SIZE even for a single process.
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", world_size)
+    args = ("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--kld_eval")
+    if world_size == "1":
+        _parse_hf_ptq_args(monkeypatch, *args)
+    else:
+        with pytest.raises(SystemExit):
+            _parse_hf_ptq_args(monkeypatch, *args)
+
+
 def test_kld_eval_scores_the_quantized_model_before_export(monkeypatch, capsys):
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,

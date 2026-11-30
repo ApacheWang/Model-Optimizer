@@ -1746,7 +1746,8 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         parser.error("--kld_score_tokens must be non-negative.")
     # The reference stays in this process's memory and is scored by the same process.
     refusals = {
-        "a torchrun launch": os.environ.get("RANK") is not None or args.use_fsdp2,
+        # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
+        "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
         "--sparsity_fmt": args.sparsity_fmt != "dense",
         "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
         "--low_memory_mode": args.low_memory_mode,
