@@ -717,7 +717,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             config = model.config.get_text_config()
             if (
                 not facts.spec.causal_context_parallel
-                or not model.supports_context_parallel
+                or not getattr(model, "supports_context_parallel", False)
                 or config._attn_implementation != "sdpa"
                 or not getattr(config, "is_causal", True)
                 or any(
@@ -767,7 +767,11 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         positions = batch.get("position_ids")
         for name in ("attention_mask", "valid_mask", "_packed_seq_ids"):
             value = batch.get(name)
-            if value is not None and (value.shape != tokens.shape or not bool(value.eq(1).all())):
+            if value is not None and (
+                not isinstance(value, torch.Tensor)
+                or value.shape != tokens.shape
+                or not bool(value.eq(1).all())
+            ):
                 raise ValueError("Native CP requires unpadded single-document causal rows")
         if batch.get("loss_mask") is not None:
             validity = _valid_token_mask(batch)
