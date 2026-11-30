@@ -365,7 +365,7 @@ class ModuleBypassAdapter:
             return batch.shape[0]
         if isinstance(batch, dict):
             for name in ("input_ids", "inputs_embeds", "hidden_states"):
-                if name in batch:
+                if batch.get(name) is not None:
                     return self.batch_size(batch[name])
             batch = batch.values()
         return next(self.batch_size(v) for v in batch if isinstance(v, torch.Tensor) and v.ndim)
@@ -374,7 +374,14 @@ class ModuleBypassAdapter:
         """Check declared context budgets for tokens or sequence-shaped hidden states."""
         _valid_token_mask(batch)
         values = (
-            batch.get("input_ids", batch.get("inputs_embeds", batch.get("hidden_states")))
+            next(
+                (
+                    batch[name]
+                    for name in ("input_ids", "inputs_embeds", "hidden_states")
+                    if batch.get(name) is not None
+                ),
+                None,
+            )
             if isinstance(batch, dict)
             else batch
         )
