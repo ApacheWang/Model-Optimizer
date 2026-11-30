@@ -308,7 +308,7 @@ def test_checkpoint_requires_directory_sync_before_training(tmp_path, monkeypatc
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("retry", ["none", "same", "restart"])
 def test_checkpoint_first_save_syncs_new_ancestor_entries(tmp_path, retry):
     student, teacher, batches = bypass_problem()
     root = tmp_path / "new-parent" / "checkpoints"
@@ -316,11 +316,11 @@ def test_checkpoint_first_save_syncs_new_ancestor_entries(tmp_path, retry):
         num_steps=1, global_batch_size=2, sequence_length=3, checkpoint_dir=str(root)
     )
     checkpoint = BypassCheckpoint(student, teacher, config, dataloader=batches, devices=[])
-    if retry:
+    if retry != "none":
         sync_directory = checkpoint_module._sync_directory
 
         def fail_parent(path):
-            if path == tmp_path:
+            if path == tmp_path and root.is_dir():
                 raise OSError("first ancestor sync failed")
             return sync_directory(path)
 
@@ -330,12 +330,15 @@ def test_checkpoint_first_save_syncs_new_ancestor_entries(tmp_path, retry):
         ):
             checkpoint.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
         assert root.is_dir()
+        if retry == "restart":
+            checkpoint = BypassCheckpoint(student, teacher, config, dataloader=batches, devices=[])
     with mock.patch.object(
         checkpoint_module, "_sync_directory", wraps=checkpoint_module._sync_directory
     ) as sync:
         checkpoint.save(1, fields={}, optimizers={}, data_position={}, rng_state=_rng_state([]))
     paths = [call.args[0] for call in sync.call_args_list]
     assert tmp_path in paths and root.parent in paths
+    assert set(tmp_path.iterdir()) == {root.parent}
     assert checkpoint.load(str(root))[0] == 1
 
 
@@ -942,6 +945,7 @@ def _distributed_resume_case(rank, size, directory, failure):
                     )
                 except ValueError as exc:
                     error = str(exc)
+                    notes = getattr(exc, "__notes__", ())
                 else:
                     raise AssertionError("Primary checkpoint failure was accepted")
         previous, state = _committed(directory, size=size, rank=rank)
@@ -954,7 +958,8 @@ def _distributed_resume_case(rank, size, directory, failure):
         primary = (
             "Primary shard failure" if failure == "shard_cleanup" else "Primary commit failure"
         )
-        assert primary in error, error
+        assert primary in error and "durability uncertain" not in error, error
+        assert any("Secondary cleanup failure" in note for note in notes), notes
         return
     if failure in ("loader_state", "priming_batch"):
         candidate = copy.deepcopy(initial)

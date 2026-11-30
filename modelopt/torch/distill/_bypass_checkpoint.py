@@ -401,13 +401,24 @@ class BypassCheckpoint(_CheckpointRanks):
             if self.directory is not None:
                 if not hasattr(os, "O_DIRECTORY"):
                     raise ValueError("Bypass checkpointing requires POSIX directory sync support")
-                ancestor = Path(self.directory).resolve()
+                root = Path(self.directory).resolve()
+                digest = hashlib.sha256(os.fsencode(root)).hexdigest()
+                self._creation_marker = f".bypass-creating-{digest}"
+                ancestor = root
                 while not ancestor.exists():
                     ancestor = ancestor.parent
-                # Existing entries are the durable boundary. Only entries created
-                # beneath it need ancestor syncing, including failed-save retries.
+                # A previous process may have made these entries visible before
+                # syncing them. Its marker identifies the original durable parent.
+                # Testing an exact name needs only search permission on ancestors.
                 _sync_directory(ancestor)
                 self._durable_directory = ancestor
+                for parent in (ancestor, *ancestor.parents):
+                    try:
+                        (parent / self._creation_marker).lstat()
+                    except FileNotFoundError:
+                        continue
+                    self._durable_directory = parent
+                    break
             model_identities = {}
             for role, model in (("student", student), ("teacher", teacher)):
                 _LOG.info("Bypass checkpoint: reading all %s model bytes for identity", role)
@@ -492,9 +503,20 @@ class BypassCheckpoint(_CheckpointRanks):
             raise ValueError("; ".join(errors))
 
         def begin():
-            root.mkdir(parents=True, exist_ok=True)
-            # Retry must also persist entries left behind by an interrupted first save.
-            _sync_directory_ancestry(root, self._durable_directory)
+            destination = root.resolve()
+            if destination != self._durable_directory:
+                marker = self._durable_directory / self._creation_marker
+                # Persist the boundary before creating anything that a fresh
+                # process might otherwise mistake for an already durable root.
+                marker.mkdir(exist_ok=True)
+                _sync_directory(self._durable_directory)
+                root.mkdir(parents=True, exist_ok=True)
+                _sync_directory_ancestry(root, self._durable_directory)
+                marker.rmdir()
+                _sync_directory(self._durable_directory)
+                self._durable_directory = destination
+            else:
+                _sync_directory(destination)
             if (root / "latest").exists():
                 previous = (root / "latest").read_text().strip()
                 if previous in {"", ".", ".."} or Path(previous).name != previous:
@@ -536,17 +558,22 @@ class BypassCheckpoint(_CheckpointRanks):
         receipts = self._gather(receipt)
         errors = [value["error"] for value in receipts if "error" in value]
 
-        def discard_pending():
+        def recover():
             current = (root / "latest").read_text().strip() if (root / "latest").is_file() else None
-            for path in (pending, root / name if current != name else None):
-                if path is not None and path.exists():
+            if current == name:
+                # The pointer advanced. Only a failed recovery sync makes this
+                # published generation's durability uncertain.
+                try:
+                    _sync_directory(root)
+                except Exception as exc:
+                    return True, f"{type(exc).__name__}: {exc}"
+                return True, None
+            for path in (pending, root / name):
+                if path.exists():
                     shutil.rmtree(path)
             temporary.unlink(missing_ok=True)
             _sync_directory(root)
-            # If latest advanced before an error, successful recovery sync makes
-            # this exact generation durable. Report success collectively rather
-            # than raising with a pointer the caller cannot retry at this step.
-            return str(root / name) if current == name else None
+            return False, None
 
         def commit():
             for rank, expected in enumerate(receipts):
@@ -592,15 +619,18 @@ class BypassCheckpoint(_CheckpointRanks):
             return Path(self._coordinate(commit))
         except Exception as primary:
             try:
-                recovered = self._coordinate(discard_pending)
-                if recovered is not None:
-                    return Path(recovered)
-            except Exception as exc:
-                raise ValueError(
-                    f"Bypass checkpoint durability uncertain for {root / name}: {primary}; "
-                    f"recovery sync failed: {exc}. After storage recovers, inspect latest "
-                    "and resume its validated generation; do not retry an unrelated same-step save."
-                ) from primary
+                published, sync_error = self._coordinate(recover)
+            except Exception as cleanup:
+                primary.add_note(f"Bypass checkpoint cleanup also failed: {cleanup}")
+            else:
+                if published:
+                    if sync_error is None:
+                        return root / name
+                    raise ValueError(
+                        f"Bypass checkpoint durability uncertain for {root / name}: {primary}; "
+                        f"recovery sync failed: {sync_error}. After storage recovers, inspect latest "
+                        "and resume its validated generation; do not retry an unrelated same-step save."
+                    ) from primary
             raise
 
     def load(self, directory):
