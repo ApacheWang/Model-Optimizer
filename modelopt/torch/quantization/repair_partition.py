@@ -305,12 +305,23 @@ def prepare_packed_weights_for_tp(model, *, synchronize=None):
     try:
         if synchronize is None:
             return _stage_packed_weights(model, journal, names)
-        error, metadata = None, {}
+        error, metadata, original_error = None, {}, None
         try:
             metadata = _stage_packed_weights(model, journal, names)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        synchronize(error)
+        except BaseException as exc:
+            original_error = exc
+            try:
+                error = f"{type(exc).__name__}: {exc}"
+            except BaseException:
+                error = "Packed TP staging failed (diagnostic unavailable)"
+        try:
+            synchronize(error)
+        except BaseException as agreement_error:
+            if original_error is not None:
+                raise original_error from agreement_error
+            raise
+        if original_error is not None:
+            raise original_error
         return metadata
     except BaseException:
         for module, weight, quantizer, buffers, attributes, real_gemm in reversed(journal):

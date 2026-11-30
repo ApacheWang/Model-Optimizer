@@ -210,9 +210,29 @@ def test_packed_frozen_projection_staging_and_restore(format_name, inference_sta
 
 
 @pytest.mark.parametrize(
-    "failure", [RuntimeError, KeyboardInterrupt, "clipped", "lsq", "learned", "peer"]
+    "failure",
+    [
+        RuntimeError,
+        KeyboardInterrupt,
+        "clipped",
+        "lsq",
+        "learned",
+        "peer",
+        "coordinated_unprintable",
+        "coordinated_interrupt",
+    ],
 )
 def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
+    class UnprintableStageError(RuntimeError):
+        def __str__(self):
+            raise RuntimeError("cannot stringify staging failure")
+
+    coordinated = failure in ("coordinated_unprintable", "coordinated_interrupt")
+    factory = {
+        "coordinated_unprintable": UnprintableStageError,
+        "coordinated_interrupt": KeyboardInterrupt,
+    }.get(failure, failure)
+    fault = factory("staging interrupted") if isinstance(factory, type) else None
 
     model = mtq.quantize(
         torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16)),
@@ -231,7 +251,7 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         snapshots.append(
             (layer.weight, dict(q._buffers), q._fake_quant, q._rotate, q._enable_pre_quant_scale)
         )
-    if isinstance(failure, str) and failure != "peer":
+    if isinstance(failure, str) and failure != "peer" and not coordinated:
         q = model[1].weight_quantizer
         q.enable()
         if failure == "clipped":
@@ -247,23 +267,33 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise failure("staging interrupted")
+            raise fault
         return original(*args)
 
-    if not isinstance(failure, str):
+    if fault is not None:
         monkeypatch.setattr(repair_partition, "pin_native_weight", fail_second)
 
+    agreements = []
+
     def refuse_peer(error):
-        assert error is None
+        agreements.append(error)
+        assert bool(error) if coordinated else error is None
         raise ValueError("peer staging interrupted")
 
     with pytest.raises(
-        ValueError if isinstance(failure, str) else failure,
-        match="native backward policy"
-        if isinstance(failure, str) and failure != "peer"
+        BaseException if coordinated else ValueError if fault is None else type(fault),
+        match=None
+        if coordinated
+        else "native backward policy"
+        if isinstance(failure, str) and failure != "peer" and not coordinated
         else "staging interrupted",
-    ):
-        prepare_packed_weights_for_tp(model, synchronize=refuse_peer if failure == "peer" else None)
+    ) as caught:
+        prepare_packed_weights_for_tp(
+            model, synchronize=refuse_peer if failure == "peer" or coordinated else None
+        )
+    if coordinated:
+        assert caught.value is fault
+        assert len(agreements) == 1 and agreements[0]
     assert model[0]._use_real_quant_gemm is None
     assert "_use_real_quant_gemm" not in model[1].__dict__
     for layer, (weight, buffers, fake_quant, rotate, pre_scale) in zip(model, snapshots):
