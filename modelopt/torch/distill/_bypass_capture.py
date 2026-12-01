@@ -28,7 +28,7 @@ from torch.utils._pytree import tree_map
 from modelopt.torch.quantization.nn import QuantModule, TensorQuantizer
 from modelopt.torch.quantization.repair import (
     _iq_quantizer,
-    _router_paths,
+    _router_modules,
     _storage_spans,
     _validate_storage_ranges,
 )
@@ -71,12 +71,11 @@ def select_output(output, selector=()):
 
 def has_iq_weights(module):
     """Inspect quantizer metadata without slicing packed or sharded weights."""
-    routers = _router_paths(module)
+    routers = _router_modules(module)
     return any(
         _iq_quantizer(q) is not None
-        for path, child in module.named_modules()
-        if isinstance(child, QuantModule)
-        and not any(path == router or path.startswith(router + ".") for router in routers)
+        for child in module.modules()
+        if isinstance(child, QuantModule) and child not in routers
         for q in child.iter_weight_quantizers_for_calibration()
     )
 
@@ -98,8 +97,8 @@ def validate_unit_ownership(student, teacher, units):
             "No eligible Bypass boundaries; provide exact modules or quantize IQ weights"
         )
     paths = [unit.student_path for unit in units]
-    routers = _router_paths(student)
-    if any(path == router or path.startswith(router + ".") for path in paths for router in routers):
+    routers = _router_modules(student)
+    if any(student.get_submodule(path) in routers for path in paths):
         raise ValueError("Bypass cannot select a frozen routing gate as a repair boundary")
     if any(
         a == b or not a or not b or a.startswith(b + ".") or b.startswith(a + ".")

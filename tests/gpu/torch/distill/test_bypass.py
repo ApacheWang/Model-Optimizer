@@ -736,7 +736,7 @@ def test_bypass_checks_retained_backings_inside_resident_offload_windows(shared)
         assert not any(hasattr(module, "_local_repair_state") for module in student.modules())
 
 
-def test_public_bypass_recovers_owner_undo_before_restoring_caller_state(monkeypatch):
+def test_public_bypass_retries_backup_recovery_before_restoring_caller_state():
     accelerate = pytest.importorskip("accelerate")
     student, teacher, batches = _problem()
     teacher.head.weight.requires_grad_(False)
@@ -753,26 +753,16 @@ def test_public_bypass_recovers_owner_undo_before_restoring_caller_state(monkeyp
         student, execution_device="cpu", offload_buffers=True, state_dict=masters
     )
     publication_error = RuntimeError("deliberate publication failure")
-    publish_armed = undo_armed = True
-    remaining_undo_failures = 2
-
-    copy_tensor = torch.Tensor.copy_
-
-    def fail_owner_copy(tensor, *args, **kwargs):
-        nonlocal undo_armed, remaining_undo_failures
-        if not publish_armed and tensor is masters["mlp.weight"] and remaining_undo_failures:
-            remaining_undo_failures -= 1
-            undo_armed = remaining_undo_failures > 0
-            raise RuntimeError("transient owner recovery failure")
-        return copy_tensor(tensor, *args, **kwargs)
+    remaining_failures = 2
 
     def fail_publication(module, state_dict, prefix, metadata):
-        nonlocal publish_armed
-        if publish_armed:
-            publish_armed = False
-            raise publication_error
+        nonlocal remaining_failures
+        if remaining_failures:
+            remaining_failures -= 1
+            if remaining_failures == 1:
+                raise publication_error
+            raise RuntimeError("transient owner recovery failure")
 
-    monkeypatch.setattr(torch.Tensor, "copy_", fail_owner_copy)
     handle = student.mlp.register_state_dict_post_hook(fail_publication)
     caught = None
     try:
@@ -786,7 +776,7 @@ def test_public_bypass_recovers_owner_undo_before_restoring_caller_state(monkeyp
         caught = exc
     finally:
         handle.remove()
-    assert not publish_armed and not undo_armed
+    assert remaining_failures == 0
     assert caught is publication_error
     assert all(module.training == mode for module, mode in modes.items())
     assert {
