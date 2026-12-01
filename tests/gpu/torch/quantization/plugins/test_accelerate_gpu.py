@@ -33,6 +33,7 @@ from _test_utils.torch.quantization.quant_utils import (
     nvfp4_static_amax_dtypes,
 )
 from _test_utils.torch.transformers_models import create_tiny_llama_dir
+from accelerate import hooks as accelerate_hooks
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
 from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -739,3 +740,47 @@ def test_layerwise_calibrate_disk_offloaded(tmp_path, use_checkpoint):
                 )
 
     assert torch.allclose(output_ref.logits, output_test.logits)
+
+
+@pytest.mark.parametrize("failure_stage", ["body", "cleanup"])
+def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, monkeypatch):
+    owner = nn.Linear(4, 4, bias=False)
+    mtq.replace_quant_module(owner)
+    quantizer = owner.input_quantizer
+    quantizer.pre_quant_scale = torch.ones(4)
+    original_stat = torch.tensor(2.0)
+    quantizer._calibrator._calib_amax = original_stat
+    hook = AlignDevicesHook(
+        execution_device="cuda:0", offload=True, weights_map=dict(owner.state_dict())
+    )
+    add_hook_to_module(owner, hook)
+    native_set = accelerate_hooks.set_module_tensor_to_device
+    failed = False
+
+    def fail_offload(module, name, device, *args, **kwargs):
+        nonlocal failed
+        if module is owner and name == "weight" and device == "meta" and not failed:
+            failed = True
+            raise RuntimeError("native cleanup failed")
+        return native_set(module, name, device, *args, **kwargs)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        with enable_weight_access_and_writeback(owner, owner), torch.no_grad():
+            assert quantizer.pre_quant_scale.is_cuda
+            assert quantizer._calibrator._calib_amax.is_cuda
+            quantizer.pre_quant_scale.add_(1)
+            quantizer._quantizer_cache = {"derived": torch.ones(4, device="cuda")}
+            if failure_stage == "body":
+                quantizer._calibrator._calib_amax = quantizer._calibrator._calib_amax + 1
+                raise RuntimeError("body failed")
+            quantizer._calibrator._calib_amax.add_(1)
+            monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_offload)
+    assert owner.weight.is_meta and hook.offload
+    assert quantizer.pre_quant_scale.device.type == "cpu"
+    torch.testing.assert_close(quantizer.pre_quant_scale, torch.ones(4))
+    assert quantizer._calibrator._calib_amax is original_stat
+    assert original_stat.device.type == "cpu"
+    torch.testing.assert_close(original_stat, torch.tensor(2.0))
+    assert quantizer._quantizer_cache is None
+    with enable_weight_access_and_writeback(owner, owner):
+        assert owner.weight.is_cuda

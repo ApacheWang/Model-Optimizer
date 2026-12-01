@@ -33,6 +33,7 @@ try:
     from accelerate import hooks as accelerate_hooks
     from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
+    from accelerate.utils.offload import PrefixedDataset
 
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
@@ -618,3 +619,33 @@ def test_weight_access_mixed_quantizer_buffer_keeps_default_export_path(writebac
             assert model.input_quantizer.pre_quant_scale.is_meta
     if resident_field == "weight":
         assert model.weight is resident
+
+
+def test_weight_access_refuses_recursive_onload_over_active_child():
+    owner = nn.Linear(4, 4, bias=False)
+    parent = nn.Sequential(owner, nn.Linear(4, 4, bias=False))
+    model = nn.Sequential(parent)
+    backing = dict(parent.state_dict())
+    add_hook_to_module(
+        parent,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, place_submodules=True, weights_map=backing
+        ),
+    )
+    add_hook_to_module(
+        owner,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, weights_map=PrefixedDataset(backing, "0.")
+        ),
+    )
+    with enable_weight_access_and_writeback(owner, model), torch.no_grad():
+        owner.weight.add_(7)
+        original = owner.weight
+        expected = original.clone()
+        with pytest.raises(ValueError, match="active descendant"):
+            with enable_weight_access_and_writeback(model, model):
+                pass
+        assert owner.weight is original
+        torch.testing.assert_close(owner.weight, expected)
+        assert parent[1].weight.is_meta
+    assert owner.weight.is_meta
