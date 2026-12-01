@@ -475,21 +475,7 @@ class IQRepairPolicy:
                             ),
                         ),
                     )
-                    checkpoint_properties = {
-                        "_if_calib": self._calibration_flags[module],
-                        "_axis": self._layouts[module][0],
-                        "_block_sizes": self._layouts[module][1],
-                        **{
-                            name: value
-                            for name, (existed, value) in self._layouts[module][4].items()
-                            if existed
-                        },
-                    }
-                    module._local_repair_properties = {
-                        name: checkpoint_properties[name]
-                        for name in TensorQuantizer._repair_overlay_properties
-                        if name in checkpoint_properties
-                    }
+                    module._local_repair_open = True
                     module._if_calib = False
                 if hasattr(module, "allow_real_quant_gemm"):
                     self._gemm_flags.setdefault(module, plan.gemm_flags[module])
@@ -543,8 +529,8 @@ class IQRepairPolicy:
     def finalize_(self, *, weight_access=None, synchronize_error=None):
         """Commit through the owner's context factory, restoring a failed writeback for retry.
 
-        ``weight_access`` accepts ``writeback`` and ``rollback`` and forwards any idempotent owner
-        rollback callback. Other owners always persist restored weights on failure.
+        ``weight_access`` accepts ``writeback`` and ``rollback``. Every owner recovers tensor
+        values by replaying this policy's CPU backups through a fresh writeback window.
         Synchronized recovery after failed entry may retain CPU copies of every managed
         disk-offloaded tensor in the owner's window, even without local backups. All
         ranks still enter matching recovery windows to preserve peer collective ordering.
@@ -566,20 +552,35 @@ class IQRepairPolicy:
                 binding.quantizer._quantizer_cache,
                 binding.quantizer._enable_pre_quant_scale,
                 binding.quantizer._rotate,
+                {},
             )
             for binding in states
         }
         backups = {}
         native = {}
         error = None
-        owner_rollback = None
         try:
-            with access(writeback=True, rollback=True) as owner_rollback:
+            with access(writeback=True, rollback=True):
                 for binding, state in states.items():
                     _validate_quantizer(binding.quantizer)
                     if binding.quantizer.num_bits != state.name:
                         raise ValueError("The native IQ format changed during repair")
                 _validate_ownership(self._units, (states,))
+                # Onload replaces meta placeholders; retain those buffer values for replay.
+                # Resident buffers remain available by reference; DTensors stay local to this rank.
+                for quantizer, (original_buffers, *_, values) in originals.items():
+                    values.update(
+                        {
+                            name: (buffer.to_local() if isinstance(buffer, DTensor) else buffer)
+                            .detach()
+                            .cpu()
+                            for name, buffer in quantizer._buffers.items()
+                            if buffer is not None
+                            and not buffer.is_meta
+                            and (original := original_buffers.get(name)) is not None
+                            and original.is_meta
+                        }
+                    )
                 native = {binding: state.native_payload() for binding, state in states.items()}
                 # Validate custom expert slices before the first write; retain no views.
                 for _, weight in _resolved_weights(states):
@@ -600,35 +601,21 @@ class IQRepairPolicy:
             return
         traceback.clear_frames(error.__traceback__)
         native.clear()
-        self._pending_rollback = backups, originals, owner_rollback
+        self._pending_rollback = backups, originals
         try:
             self._restore_publication(access, synchronize_error)
         except BaseException as exc:
             error.add_note(f"IQ publication rollback failed: {_describe_error(exc)}")
             traceback.clear_frames(exc.__traceback__)
         states.clear()
-        owner_rollback = state = None
+        state = None
         raise error
 
     def _restore_publication(self, access, synchronize_error):
         assert self._pending_rollback is not None
-        backups, originals, owner_rollback = self._pending_rollback
+        backups, originals = self._pending_rollback
         rollback_error = None
-        owner_restored = False
-        if owner_rollback is not None:
-            try:
-                owner_rollback()
-                owner_restored = True
-            except BaseException as exc:
-                rollback_error = exc
-                traceback.clear_frames(exc.__traceback__)
-        # Never expire an unfinished owner receipt by entering another access window.
-        # Agree on this stage before peers can enter collective-bearing recovery access.
-        rollback_error = _agree_on_error(rollback_error, synchronize_error)
-        if rollback_error is not None:
-            traceback.clear_frames(rollback_error.__traceback__)
-            raise rollback_error
-        for quantizer, (buffers, nonpersistent, cache, pre_scale, rotate) in originals.items():
+        for quantizer, (buffers, nonpersistent, cache, pre_scale, rotate, _) in originals.items():
             # Owner recovery can mutate live registrations before another transient failure.
             quantizer._buffers = buffers.copy()
             quantizer._non_persistent_buffers_set = nonpersistent.copy()
@@ -638,7 +625,21 @@ class IQRepairPolicy:
         if backups or synchronize_error is not None:
             try:
                 # Peers without a backup still enter the same owner collectives.
-                with access(writeback=not owner_restored, rollback=True):
+                with access(writeback=True, rollback=True):
+                    # Native onload reads the last published maps, so restore buffers after it.
+                    for quantizer, (*_, values) in originals.items():
+                        for name, original in values.items():
+                            target = quantizer._buffers[name]
+                            try:
+                                if target is None or target.is_meta:
+                                    raise ValueError(
+                                        "Recovery requires materialized quantizer buffers"
+                                    )
+                                if isinstance(target, DTensor):
+                                    target = target.to_local()
+                                target.copy_(original)
+                            finally:
+                                del target
                     for binding, weight in _resolved_weights(backups):
                         try:
                             weight.copy_(backups[binding])
@@ -704,8 +705,8 @@ class IQRepairPolicy:
                     setattr(quantizer, name, value)
                 elif hasattr(quantizer, name):
                     delattr(quantizer, name)
-            if "_local_repair_properties" in quantizer.__dict__:
-                delattr(quantizer, "_local_repair_properties")
+            if "_local_repair_open" in quantizer.__dict__:
+                delattr(quantizer, "_local_repair_open")
         self._layouts.clear()
         for (module, name), (original, flag) in self._flags.items():
             if original not in active:

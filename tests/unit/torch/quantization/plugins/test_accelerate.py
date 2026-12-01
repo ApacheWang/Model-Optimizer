@@ -16,9 +16,6 @@
 import pickle
 from collections import UserDict
 from collections.abc import Mapping
-from contextlib import nullcontext
-
-
 from contextlib import contextmanager, nullcontext
 
 import pytest
@@ -985,9 +982,7 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
         (mode, stage)
         for mode in ("cpu_offload", "disk_offload")
         for stage in ("local_writeback", "peer", "peer_recovery_cleanup")
-    ]
-    # Only resident CPU backing snapshots use copy_ during owner undo.
-    + [("cpu_offload", "peer_owner_rollback")],
+    ],
 )
 def test_iq_finalize_writeback_failure_restores_state_for_retry(
     offload_mode, failure_stage, tmp_path, monkeypatch
@@ -1025,42 +1020,21 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
     else:
         disk_offload(model, tmp_path / "offload", execution_device="cpu", offload_buffers=True)
     dataset = model[0]._hf_hook.weights_map.dataset
-    backing = getattr(dataset, "state_dict", dataset)
-    original_backing = dict(backing)
     policy = IQRepairPolicy()
     plan = plan_iq_repair([model])
 
     window = 0
-    events = []
     checked_originals = False
-    in_owner_undo = False
-    owner_undo_fault_armed = failure_stage == "peer_owner_rollback"
 
     @contextmanager
     def weight_access(**kwargs):
-        nonlocal window, checked_originals, in_owner_undo
+        nonlocal window, checked_originals
         window += 1
-        events.append(("access", window))
-        with offload_weight_access(model, **kwargs) as undo:
+        with enable_weight_access_and_writeback(model, model, **kwargs):
             if failure_stage == "peer_recovery_cleanup" and window == 4:
                 torch.testing.assert_close(model.state_dict(), original, rtol=0, atol=0)
                 checked_originals = True
-
-            def owner_undo():
-                nonlocal in_owner_undo
-                in_owner_undo = True
-                events.append(("undo_begin", owner_undo, undo))
-                try:
-                    undo()
-                except BaseException as exc:
-                    events.append(("undo_error", owner_undo, undo, str(exc)))
-                    raise
-                else:
-                    events.append(("undo_ok", owner_undo, undo))
-                finally:
-                    in_owner_undo = False
-
-            yield owner_undo if failure_stage == "peer_owner_rollback" else undo
+            yield
 
     failure = RuntimeError("late IQ writeback failure")
     armed = True
@@ -1073,7 +1047,6 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
 
     def synchronize_error(error):
         nonlocal armed
-        events.append(("sync", error))
         if armed and failure_stage.startswith("peer"):
             armed = False
             raise failure
@@ -1096,15 +1069,6 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             raise RuntimeError("one-shot recovery cleanup failure")
         return set_tensor(owner, name, device, *args, **kwargs)
 
-    copy_tensor = torch.Tensor.copy_
-
-    def fail_owner_undo_copy(tensor, *args, **kwargs):
-        nonlocal owner_undo_fault_armed
-        if in_owner_undo and owner_undo_fault_armed:
-            owner_undo_fault_armed = False
-            raise RuntimeError("one-shot owner undo copy failure")
-        return copy_tensor(tensor, *args, **kwargs)
-
     try:
         with offload_weight_access(model, writeback=False):
             fields = policy.prepare_plan(plan, 0)
@@ -1124,7 +1088,6 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             for owner in model
         }
         monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_partial_recovery)
-        monkeypatch.setattr(torch.Tensor, "copy_", fail_owner_undo_copy)
         handle = model[0].register_state_dict_post_hook(fail_writeback)
         try:
             with pytest.raises(RuntimeError) as error:
@@ -1142,18 +1105,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                 assert {name: tensor.device for name, tensor in saved_buffers.items()} == placement
                 assert saved_nonpersistent == nonpersistent
             monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", set_tensor)
-        if failure_stage == "peer_owner_rollback":
-            assert not owner_undo_fault_armed
-            assert policy._pending_rollback is not None
-            callback = policy._pending_rollback[2]
-            undo_error_index = next(i for i, event in enumerate(events) if event[0] == "undo_error")
-            failed_undo = events[undo_error_index]
-            assert failed_undo[1] is callback
-            assert events[undo_error_index + 1] == (
-                "sync",
-                "RuntimeError: one-shot owner undo copy failure",
-            )
-            assert not any(event[0] == "access" for event in events[undo_error_index + 1 :])
+        if failure_stage == "peer_recovery_cleanup":
             with pytest.raises(RuntimeError, match="Retry IQ finalization recovery"):
                 policy.close()
         else:
@@ -1161,9 +1113,6 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             assert all(owner._hf_hook.offload for owner in model)
             assert all(hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
             assert all(owner.weight_quantizer._enable_pre_quant_scale for owner in model)
-            assert backing.keys() == original_backing.keys()
-            for name, value in original_backing.items():
-                assert backing[name] is value
             for name, value in original.items():
                 torch.testing.assert_close(dataset[name], value, check_dtype=False, rtol=0, atol=0)
             with offload_weight_access(model, writeback=False):
@@ -1173,18 +1122,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                     torch.testing.assert_close(state[name], value, rtol=0, atol=0)
             for owner, output in zip(model, expected, strict=True):
                 torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
-        retry_start = len(events)
-        policy.finalize_(
-            weight_access=weight_access,
-            synchronize_error=synchronize_error if failure_stage == "peer_owner_rollback" else None,
-        )
-        if failure_stage == "peer_owner_rollback":
-            # Retry must invoke the original receipt, succeed, and agree before new access.
-            assert events[retry_start] == ("undo_begin", callback, failed_undo[2])
-            assert events[retry_start + 1] == ("undo_ok", callback, failed_undo[2])
-            assert events[retry_start + 2] == ("sync", None)
-            assert events[retry_start + 3][0] == "access"
-            assert sum(event[0] == "undo_begin" for event in events) == 2
+        policy.finalize_(weight_access=weight_access)
         if failure_stage == "peer_recovery_cleanup":
             assert checked_originals
             assert policy._pending_rollback is None
