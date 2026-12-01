@@ -63,6 +63,7 @@ from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
+from modelopt.torch.quantization.utils.core_utils import module_name_maps
 from modelopt.torch.quantization.utils.native_weight import get_pinned_native_weight
 
 try:
@@ -2232,3 +2233,55 @@ def test_native_tp_output_registry_aliases():
         _tp_output_layouts(model, {"0": "bypass_unregistered_style"})
     for style in ("replicate", "replicated_with_grad_allreduce"):
         assert isinstance(_tp_output_layouts(model, {"0": style})["0"], str)
+
+
+@patch("torch.cuda.is_available", return_value=False)
+def _mixed_owner_entry_worker(rank, size, failure, _cuda_available):
+    assert size == 4
+    world = _runtime_mesh("fsdp")
+    pairs = init_device_mesh("cpu", (2, 2), mesh_dim_names=("replicate", "fsdp"))
+    torch.manual_seed(13)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)
+    )
+    fully_shard(model[0], mesh=pairs["fsdp"])
+    fully_shard(model[1], mesh=world)
+    fully_shard(model, mesh=world)
+    runtime = DistributedBypassRuntime(torch_mesh_context(world), mtd.BypassConfig(num_steps=0))
+    runtime.student, runtime.names = model, module_name_maps(model)
+    if failure and rank < 2:
+        model[0].unshard()
+    originals = list(model.parameters())
+    before = [
+        (parameter.to_local() if isinstance(parameter, DTensor) else parameter).detach().clone()
+        for parameter in originals
+    ]
+    try:
+        if failure:
+            with pytest.raises(ValueError), runtime.weight_access(model, rollback=True):
+                pytest.fail("A native-full owner reached a different mesh's writeback")
+        else:
+            with runtime.weight_access(model, rollback=True), torch.no_grad():
+                for parameter in model.parameters():
+                    assert not isinstance(parameter, DTensor)
+                    parameter.add_(1)
+        for parameter, original, value in zip(model.parameters(), originals, before, strict=True):
+            assert parameter is original
+            local = parameter.to_local() if isinstance(parameter, DTensor) else parameter
+            torch.testing.assert_close(local, value + (not failure))
+    finally:
+        if failure and rank < 2:
+            model[0].reshard()
+
+
+@pytest.mark.parametrize("bypass_cpu_workers", [4], indirect=True)
+def test_physical_owner_entry_failure_agrees_before_another_mesh(bypass_cpu_workers):
+    # Warm imports and real owner scopes before bounding a collective-order regression.
+    bypass_cpu_workers.run(_mixed_owner_entry_worker, False)
+    timeout, grace = bypass_cpu_workers.job_timeout, bypass_cpu_workers.failure_grace
+    try:
+        bypass_cpu_workers.job_timeout = 15
+        bypass_cpu_workers.failure_grace = 2
+        bypass_cpu_workers.run(_mixed_owner_entry_worker, True)
+    finally:
+        bypass_cpu_workers.job_timeout, bypass_cpu_workers.failure_grace = timeout, grace
