@@ -765,19 +765,20 @@ A run that cannot shard the model the way the plan asks fails before loading, ra
 
 ## Evaluate Accuracy
 
-### KL divergence before export
+### Conditional top-k KL before export
 
 `--kld_eval` compares the calibrated model with the original model, before export, and prints one number:
 
 ```bash
 python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
-# ... KLD: <score> nats
+# ... Conditional top-k KL: <score> nats
 ```
 
-Before calibration, the original model writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, in batches of `--kld_generation_batch_size` (64). At `--kld_score_tokens` (512) evenly spaced positions per continuation, it keeps its `--kld_top_k` (2048) most likely tokens in host memory, up to 2.5 GB at the defaults. After calibration, the score is KL(original ‖ quantized) over those tokens, averaged within each prompt and then across prompts. A lower score means the quantized model stays closer to the original. Nothing is written to disk, and the flag does not change the exported checkpoint.
+Before calibration, the original model writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, in batches of `--kld_generation_batch_size` (64). At `--kld_score_tokens` (512) evenly spaced positions per continuation, it keeps its `--kld_top_k` (2048) most likely tokens in host memory, up to 2.5 GB at the defaults. After calibration, the score is the conditional top-k KL(original ‖ quantized): both distributions are renormalized over those tokens, and the KL is averaged within each prompt and then across prompts. A lower score means the quantized model stays closer to the original. Because of the renormalization, probability the quantized model moves to tokens outside the top-k set does not raise the score. The evaluation writes no artifact of its own, though Hugging Face may cache the dataset, and the flag does not change the exported checkpoint. If scoring fails, the run warns and exports without a score.
 
 The default dataset is private to the NVIDIA organization on Hugging Face. Without access, pass `--kld_dataset` with any dataset whose `test` split has a chat `messages` column.
-The evaluation runs in a single process (the model may span several GPUs) on text-only models. It refuses `torchrun` launches, layerwise calibration, `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
+
+The evaluation runs in a single process (the model may span several GPUs) on text-only, decoder-only models. It refuses `torchrun` launches, layerwise calibration (from `--recipe` or a `--qformat` preset such as `iq2_s`), `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
 
 ### TensorRT-LLM Validation
 

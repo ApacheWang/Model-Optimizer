@@ -13,12 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""KL divergence between the original and the quantized model, for ``hf_ptq.py --kld_eval``.
+"""Conditional top-k KL between the original and the quantized model, for ``hf_ptq.py --kld_eval``.
 
 ``collect_reference`` runs on the original model before calibration and keeps, in host memory,
 its greedy continuations and its top-k log-probabilities at evenly spaced positions.
-``score`` runs on the quantized model and returns KL(original || quantized) in nats over those
-top-k tokens, averaged within each prompt and then across prompts.
+``score`` runs on the quantized model and returns KL(original || quantized) in nats with both
+distributions renormalized over those top-k tokens, averaged within each prompt and then across
+prompts. Probability the quantized model moves outside the top-k set does not count.
 """
 
 import copy
@@ -89,8 +90,11 @@ def collect_reference(
     eos = model.generation_config.eos_token_id
     eos_ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
     generation = copy.deepcopy(model.generation_config)
+    # One greedy continuation per prompt, whatever beam or sample settings the model ships with.
     generation.update(
         do_sample=False,
+        num_beams=1,
+        num_return_sequences=1,
         max_new_tokens=max_new_tokens,
         pad_token_id=pad_token_id,
         temperature=None,
@@ -125,7 +129,7 @@ def collect_reference(
 
 @torch.no_grad()
 def score(model, reference):
-    """Return the mean KL(original || model) in nats over the reference's prompts."""
+    """Return the mean conditional top-k KL(original || model) in nats over the reference's prompts."""
     model.eval()
     total = torch.zeros((), dtype=torch.float32)
     for sample in reference:
@@ -140,7 +144,7 @@ def score(model, reference):
         del logits
     result = (total / len(reference)).item()
     if not math.isfinite(result):
-        raise ValueError("Non-finite KLD: the quantized model produced non-finite logits.")
+        raise ValueError("Non-finite KL: the quantized model produced non-finite logits.")
     return result
 
 

@@ -55,3 +55,16 @@ def test_kld_is_zero_before_quantization_and_positive_after(monkeypatch, tmp_pat
     assert kld_eval.score(model, reference) > 1e-6
 
     assert not any(tmp_path.iterdir()), "the evaluation must not write files"
+
+
+def test_reference_is_one_greedy_continuation_per_prompt_whatever_the_generation_config():
+    model = get_tiny_qwen3().eval()
+    options = {"pad_token_id": 0, "max_new_tokens": 8, "generation_batch_size": 2}
+    options |= {"top_k": 16, "score_tokens": 4, "seed": 7}
+    greedy = kld_eval.collect_reference(model, PROMPTS, **options)
+
+    model.generation_config.num_beams = 2
+    model.generation_config.num_return_sequences = 2
+    reference = kld_eval.collect_reference(model, PROMPTS, **options)
+
+    assert [s.continuation for s in reference] == [s.continuation for s in greedy]

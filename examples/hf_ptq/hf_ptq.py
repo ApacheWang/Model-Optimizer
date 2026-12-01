@@ -1110,10 +1110,18 @@ def quantize_main(
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
         spec = get_ptq_spec(model_type)
+        # is_layerwise reads only --recipe; a --qformat preset can calibrate layerwise too.
+        preset_layerwise = recipe is None and any(
+            block.get("enable", False)
+            for name in args.qformat.split(",")
+            for block in _layerwise_blocks(QUANT_CFG_CHOICES.get(name, {}).get("algorithm"))
+        )
         refusals = {
-            "layerwise calibration": is_layerwise or args.layerwise_export,
+            "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
             "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
             "models that cannot generate": spec.generation_unsupported,
+            # Scoring feeds prompt and continuation as one decoder-only sequence.
+            "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
             "a tokenizer without a pad or EOS token": tokenizer is None
             or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
             # These runs save AutoQuantize scores and leave no quantized model to score.
@@ -1299,7 +1307,13 @@ def quantize_main(
         apply_cast_mxfp4_to_nvfp4(language_model, args.local_checkpoint_path)
 
     if kld_reference is not None:
-        print(f"KLD: {kld_eval.score(full_model, kld_reference):.6f} nats")
+        # Like the post-PTQ preview, a failed optional score must not discard the calibration.
+        # --kld_eval runs in one process, so no other rank waits on this one.
+        try:
+            kl = kld_eval.score(full_model, kld_reference)
+            print(f"Conditional top-k KL: {kl:.6f} nats")
+        except Exception as e:
+            warnings.warn(f"--kld_eval scoring failed, exporting without a score: {e}")
         del kld_reference
 
     post_quantize(
@@ -1627,9 +1641,11 @@ def parse_args() -> argparse.Namespace:
 
     kld = parser.add_argument_group(
         "KLD evaluation",
-        "Before export, score the quantized model against the original one: KL(original || "
-        "quantized) in nats over the original's top-k tokens, on its greedy continuations of "
-        "chat prompts. Prints one number and writes nothing to disk.",
+        "Before export, score the quantized model against the original one: conditional top-k "
+        "KL(original || quantized) in nats, with both distributions renormalized over the "
+        "original's top-k tokens, on its greedy continuations of chat prompts. Probability moved "
+        "outside the top-k set does not count. Prints one number and writes no evaluation "
+        "artifact, though Hugging Face may cache the dataset.",
     )
     kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
     kld.add_argument(
