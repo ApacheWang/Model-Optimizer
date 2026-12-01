@@ -1007,7 +1007,9 @@ def enable_weight_access_and_writeback(
         module: Module whose weights the caller needs.
         root_model: Logical model root used to find enclosing FSDP2 owners.
         names: Optional reusable module-name index.
-        writeback: Publish edits on successful exit; False opens a read-only window.
+        writeback: Request the route's native writeback. Default FSDP2 also publishes on
+            body failure; Accelerate CPU aliases can retain edits even when False.
+            Callers needing value restoration must keep their own backups.
         rollback: Enable coordinated FSDP2 staging; other routes retain native behavior.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
@@ -1089,6 +1091,20 @@ def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False
         )
     except ImportError:
         return False
+
+
+def _has_suspended_accelerate_offload(module):
+    hooks = [getattr(child, "_hf_hook", None) for child in module.modules()]
+    while hooks:
+        hook = hooks.pop()
+        hooks.extend(getattr(hook, "hooks", ()))
+        try:
+            owner = _get_accelerate_offload_hook(hook, include_suspended=True)
+        except ImportError:
+            return False
+        if owner is not None and not owner.offload:
+            return True
+    return False
 
 
 @contextmanager

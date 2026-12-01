@@ -26,7 +26,10 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
-from modelopt.torch.quantization.utils.core_utils import enable_weight_access_and_writeback
+from modelopt.torch.quantization.utils.core_utils import (
+    enable_weight_access_and_writeback,
+    has_accelerate_offload,
+)
 
 try:
     from accelerate import cpu_offload, disk_offload
@@ -38,9 +41,13 @@ try:
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
 
-from modelopt.torch.quantization.plugins.accelerate import (
-    weight_access_and_writeback_context as offload_weight_access,
-)
+
+def offload_weight_access(*args, **kwargs):
+    # Keep the Accelerate-only tests collectable without the optional HF integration.
+    pytest.importorskip("transformers")
+    from modelopt.torch.quantization.plugins.accelerate import weight_access_and_writeback_context
+
+    return weight_access_and_writeback_context(*args, **kwargs)
 
 
 def test_linear_with_accelerate_monkey_patched_forward():
@@ -671,34 +678,29 @@ def test_cpu_weight_access_preserves_quantizer_storage_rebindings():
     torch.testing.assert_close(quantizer._calibrator._calib_amax, torch.tensor(4.0))
 
 
-def test_nested_weight_access_refuses_a_partly_suspended_hook_chain():
+@pytest.mark.parametrize("suspended", [False, True])
+def test_weight_access_refuses_multiple_offload_hooks(suspended):
     owner = nn.Linear(4, 4, bias=False)
-    original = owner.weight.detach().double().clone()
+    original = owner.weight.detach().clone()
     maps = [{"weight": original.clone()} for _ in range(2)]
     hooks = [AlignDevicesHook(execution_device="cpu", offload=True, weights_map=m) for m in maps]
     for hook in hooks:
         add_hook_to_module(owner, hook, append=True)
-    with (
-        pytest.raises(RuntimeError, match="caller failed"),
-        enable_weight_access_and_writeback(owner, owner),
-        torch.no_grad(),
-    ):
-        owner.weight.add_(7)
-        staged = owner.weight
-        with (
-            pytest.raises(ValueError, match="active offload hook"),
-            enable_weight_access_and_writeback(owner, owner),
-        ):
-            pytest.fail("A second hook entered an active owner's window")
-        assert owner.weight is staged
-        raise RuntimeError("caller failed")
-    assert all(hook.offload for hook in hooks)
-    assert owner.weight.is_meta
+    if suspended:
+        hooks[0].pre_forward(owner)
+        hooks[0].offload = False
+    parameter = owner.weight
+    with pytest.raises(ValueError), enable_weight_access_and_writeback(owner, owner):
+        pytest.fail("An ambiguous offload chain entered")
+    assert owner.weight is parameter
+    assert hooks[0].offload is not suspended
+    assert hooks[1].offload
     for mapping in maps:
         torch.testing.assert_close(mapping["weight"], original)
 
 
-def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path, partial):
     # Transformers is optional for the Accelerate-only tests in this module.
     transformers = pytest.importorskip("transformers")
     from modelopt.torch.export import export_hf_checkpoint
@@ -708,7 +710,7 @@ def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path):
             vocab_size=16,
             hidden_size=8,
             intermediate_size=16,
-            num_hidden_layers=1,
+            num_hidden_layers=2,
             num_attention_heads=2,
             num_key_value_heads=2,
         )
@@ -718,8 +720,42 @@ def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path):
     expected = model(inputs).logits.detach()
     cpu_offload(model, execution_device="cpu", offload_buffers=True)
     hooks = {owner: owner._hf_hook for owner in model.modules() if hasattr(owner, "_hf_hook")}
-    with enable_weight_access_and_writeback(model, model):
+    unit = model.model.layers[0] if partial else model
+    with enable_weight_access_and_writeback(unit, model):
         with pytest.raises(NotImplementedError, match="offload"):
             export_hf_checkpoint(model, export_dir=tmp_path / "export")
         assert all(owner._hf_hook is hook for owner, hook in hooks.items())
     torch.testing.assert_close(model(inputs).logits, expected)
+
+
+@pytest.mark.parametrize("writeback", [False, True])
+def test_weight_access_refuses_partly_resident_parameter_owner(writeback):
+    owner = nn.Linear(4, 4)
+    cpu_offload(owner, execution_device="cpu")
+    replacement = nn.Parameter(torch.full((4, 4), 7.0))
+    owner.weight = replacement
+    bias = owner.bias
+    with (
+        pytest.raises(ValueError),
+        enable_weight_access_and_writeback(nn.Sequential(owner), owner, writeback=writeback),
+    ):
+        pytest.fail("Mixed placement entered native onload")
+    assert owner.weight is replacement and owner.bias is bias
+    assert has_accelerate_offload(owner) and bias.is_meta
+    torch.testing.assert_close(owner.weight, torch.full((4, 4), 7.0))
+
+
+def test_nested_suspended_owner_does_not_require_writable_backing():
+    class ReadableWeights(UserDict):
+        pass
+
+    owner = nn.Linear(4, 4, bias=False)
+    backing = ReadableWeights({"weight": owner.weight.detach().clone()})
+    add_hook_to_module(
+        owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+    )
+    with offload_weight_access(owner, writeback=False):
+        parameter = owner.weight
+        with offload_weight_access(owner):
+            assert owner.weight is parameter
+    assert owner.weight.is_meta

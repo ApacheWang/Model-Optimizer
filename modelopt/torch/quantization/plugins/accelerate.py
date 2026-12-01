@@ -72,7 +72,11 @@ def _managed_tensors(module, recurse=False):
 
 def _needs_materialize(module, hook):
     parameters = list(module.parameters(recurse=hook.place_submodules))
-    # A resident parameter may contain caller edits; native onload would overwrite them.
+    # Native pre_forward reloads every slot, including resident caller replacements.
+    if any(tensor.is_meta for tensor in parameters) and not all(
+        tensor.is_meta for tensor in parameters
+    ):
+        raise ValueError("Offload weight access cannot onload partly resident parameters")
     return any(tensor.is_meta for tensor in parameters) or (
         not parameters
         and hook.offload_buffers
@@ -286,14 +290,14 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
                 hooks.append(hook)
         if not hooks:
             continue
-        if len(hooks) > 1 and any(not hook.offload for hook in hooks):
-            raise ValueError("Weight access overlaps an active offload hook in this owner's chain")
+        if len(hooks) > 1:
+            raise ValueError("Weight access does not support multiple offload hooks on one owner")
         hook = next((hook for hook in hooks if hook.offload), hooks[0])
-        needs_materialize = _needs_materialize(mod, hook)
+        needs_materialize = False
         materialized.append((mod, hook, needs_materialize))
 
     for _, hook, _ in materialized:
-        if writeback:
+        if writeback and hook.offload:
             _resident_weights_map(_weights_map_and_prefix(hook)[0])
         assert len(hook.weights_map) > 0
 
@@ -303,6 +307,10 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
             if hook.offload and hook.place_submodules:
                 if any(child in suspended for child in mod.modules()):
                     raise ValueError("Recursive offload onload would replace an active descendant")
+
+    materialized = [
+        (mod, hook, hook.offload and _needs_materialize(mod, hook)) for mod, hook, _ in materialized
+    ]
 
     entered = []
     ready = False

@@ -46,6 +46,7 @@ from modelopt.torch.quantization.utils.core_utils import (
     ModuleNames,
     enable_weight_access_and_writeback,
     module_name_maps,
+    requires_weight_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import get_unwrapped_name, safe_save
@@ -396,7 +397,8 @@ def _enable_writeback_for_group(
     """
     with ExitStack() as stack:
         for m in group:
-            stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
+            if requires_weight_materialization(m, root_model, names):
+                stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
         yield
 
 
@@ -701,6 +703,8 @@ def export_hf_vllm_fq_checkpoint(
             # Default path: fakequant into the resmoothed state_dict copy (do not refresh
             # from model.state_dict() or resmooth is lost).
             for module_name, module in model.named_modules():
+                if not isinstance(module, QuantModule):
+                    continue
                 with enable_weight_access_and_writeback(module, model):
                     _fakequant_module_weights(
                         module,

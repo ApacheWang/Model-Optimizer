@@ -102,7 +102,10 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     quantizer_attr_names,
 )
-from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.core_utils import (
+    _has_suspended_accelerate_offload,
+    has_accelerate_offload,
+)
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
@@ -2234,7 +2237,9 @@ def export_hf_checkpoint(
         # An offloaded model would take the streaming path below, which is not expert-parallel-aware:
         # every rank would write its own experts over the others', with no error. Offload is set up
         # per rank, so the ranks decide together and refuse alike, before anything is folded.
-        if all_reduce("accelerate offload", lambda: has_accelerate_offload(model), any):
+        if all_reduce(
+            "accelerate offload", lambda: has_accelerate_offload(model, include_suspended=True), any
+        ):
             raise NotImplementedError(
                 "An expert-parallel export cannot take the offloaded streaming path: it is not "
                 "expert-parallel-aware, and every rank would write its own experts over the "
@@ -2242,6 +2247,10 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    if _has_suspended_accelerate_offload(model):
+        raise NotImplementedError(
+            "Close active offload weight-access windows before exporting the model."
+        )
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded
