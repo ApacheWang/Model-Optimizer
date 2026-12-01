@@ -642,9 +642,11 @@ def test_weight_access_refuses_recursive_onload_over_active_child():
         owner.weight.add_(7)
         original = owner.weight
         expected = original.clone()
-        with pytest.raises(ValueError, match="active descendant"):
-            with enable_weight_access_and_writeback(model, model):
-                pass
+        with (
+            pytest.raises(ValueError, match="active descendant"),
+            enable_weight_access_and_writeback(model, model),
+        ):
+            pass
         assert owner.weight is original
         torch.testing.assert_close(owner.weight, expected)
         assert parent[1].weight.is_meta
