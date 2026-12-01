@@ -999,7 +999,8 @@ def enable_weight_access_and_writeback(
     """Materialize FSDP2, HF TP or Accelerate weights and publish edits on exit.
 
     ``rollback=True`` enables coordinated FSDP2 staging. Callers restore edited values from
-    their own backups; the context yields no undo callback.
+    their own backups; the context yields no undo callback. Other routes retain their native
+    behavior regardless of ``rollback``. Reuse ``names`` to avoid repeated whole-model scans.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(

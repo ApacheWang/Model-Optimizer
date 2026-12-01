@@ -129,7 +129,7 @@ _CALIBRATORS = ("_calibrator", "_bias_calibrator")
 
 
 def _quantizer_tensors(module):
-    """``(key, tensor)`` for the state of ``module``'s own quantizers and their calibrators."""
+    """``(key, tensor, registry)`` for the state of ``module``'s own quantizers and their calibrators."""
     for quantizer in _own_quantizers(module):
         sources = {"_parameters": quantizer._parameters, "_buffers": quantizer._buffers}
         for source in _CALIBRATORS:
@@ -138,7 +138,7 @@ def _quantizer_tensors(module):
         for source, tensors in sources.items():
             for name, tensor in tensors.items():
                 if isinstance(tensor, torch.Tensor):
-                    yield (id(quantizer), source, name), tensor
+                    yield (id(quantizer), source, name), tensor, tensors
 
 
 @contextmanager
@@ -181,44 +181,84 @@ def _carry_quantizers_with_offload(hook):
     if getattr(hook, "_modelopt_carries_quantizers", False):
         return
     pre_forward, post_forward = hook.pre_forward, hook.post_forward
-    onloaded: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
+    onloaded = {}
+    resident_keys = set()
+    aborted = False
+
+    def abort_carried(module):
+        nonlocal aborted
+        aborted = True
+        for key, (tensor, master, _, registry) in onloaded.items():
+            tensor.data = master
+            registry[key[-1]] = tensor
+        onloaded.clear()
+        for key, tensor, _ in _quantizer_tensors(module):
+            if key not in resident_keys and tensor.device.type not in ("cpu", "meta"):
+                tensor.data = tensor.data.cpu()
+        for quantizer in _own_quantizers(module):
+            quantizer._quantizer_cache = None
 
     def carrying_pre_forward(module, *args, **kwargs):
+        nonlocal aborted
+        if hook.offload:
+            aborted = False
+            resident_keys.clear()
+            resident_keys.update(
+                key
+                for key, tensor, _ in _quantizer_tensors(module)
+                if tensor.device.type not in ("cpu", "meta")
+            )
         with _offload_buffer_persistence(module, hook):
             result = pre_forward(module, *args, **kwargs)
         if hook.offload:
-            for key, tensor in _quantizer_tensors(module):
+            for key, tensor, registry in _quantizer_tensors(module):
                 if tensor.device.type == "cpu":
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
-                    onloaded[key] = (tensor, master, tensor._version)
+                    onloaded[key] = (tensor, master, tensor._version, registry)
         return result
 
     def carrying_post_forward(module, output):
-        with _offload_buffer_persistence(module, hook):
-            output = post_forward(module, output)
-        if hook.offload:
-            for key, tensor in _quantizer_tensors(module):
-                # meta: a hook that places submodules offloaded it already.
-                if tensor.device.type in ("cpu", "meta"):
-                    continue
-                entry = onloaded.pop(key, None)
-                if entry is None or entry[0] is not tensor:
-                    tensor.data = tensor.data.cpu()
-                    continue
-                master = entry[1]
-                if key[1] not in _CALIBRATORS or entry[2] != tensor._version:
-                    if master.shape != tensor.shape or master.dtype != tensor.dtype:
+        try:
+            with _offload_buffer_persistence(module, hook):
+                output = post_forward(module, output)
+            if hook.offload and not aborted:
+                for key, tensor, _ in _quantizer_tensors(module):
+                    # meta: a hook that places submodules offloaded it already.
+                    if tensor.device.type in ("cpu", "meta"):
+                        continue
+                    entry = onloaded.pop(key, None)
+                    if entry is None or entry[0] is not tensor:
+                        if entry is not None:
+                            entry[0].data = entry[1]
                         tensor.data = tensor.data.cpu()
                         continue
-                    # Into the existing master: a new CPU tensor costs 8x as much in page faults.
-                    master.copy_(tensor.data)
-                tensor.data = master
-            for quantizer in _own_quantizers(module):
-                quantizer._quantizer_cache = None
-        return output
+                    master = entry[1]
+                    if key[1] not in _CALIBRATORS or entry[2] != tensor._version:
+                        if master.shape != tensor.shape or master.dtype != tensor.dtype:
+                            tensor.data = tensor.data.cpu()
+                            continue
+                        # Into the existing master: a new CPU tensor costs 8x as much in page faults.
+                        master.copy_(tensor.data)
+                    tensor.data = master
+                for tensor, master, _, _ in onloaded.values():
+                    tensor.data = master
+                onloaded.clear()
+                for quantizer in _own_quantizers(module):
+                    quantizer._quantizer_cache = None
+            return output
+        except BaseException as exc:
+            if hook.offload:
+                try:
+                    abort_carried(module)
+                except BaseException as cleanup_error:
+                    exc.add_note(
+                        f"Carried quantizer cleanup failed: {type(cleanup_error).__name__}"
+                    )
+            raise
 
     hook.pre_forward, hook.post_forward = carrying_pre_forward, carrying_post_forward
+    hook._modelopt_abort_carried_quantizers = abort_carried
     hook._modelopt_carries_quantizers = True
 
 
@@ -227,7 +267,7 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
     """Materialize offloaded owners, including descendants of composite modules.
 
     On failure, restore backing maps and pre-window registrations and skip writeback.
-    Callers restore in-place edits to resident or CPU-aliased tensors from their own backups.
+    Callers restore in-place or already-published values from their own backups.
     """
     assert any(hasattr(child, "_hf_hook") for child in module.modules())
 
@@ -244,9 +284,16 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         materialized.append((mod, hook, needs_materialize))
 
     for _, hook, _ in materialized:
-        assert len(hook.weights_map) > 0
         if writeback:
             _resident_weights_map(_weights_map_and_prefix(hook)[0])
+        assert len(hook.weights_map) > 0
+
+    suspended = {mod for mod, hook, _ in materialized if not hook.offload}
+    if suspended:
+        for mod, hook, needs_materialize in materialized:
+            if hook.offload and hook.place_submodules and needs_materialize:
+                if any(child in suspended for child in mod.modules()):
+                    raise ValueError("Recursive offload onload would replace an active descendant")
 
     entered = []
     ready = False
@@ -364,6 +411,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
             hook.offload = True
             try:
                 if was_materialized:
+                    if error is not None and hasattr(hook, "_modelopt_abort_carried_quantizers"):
+                        hook._modelopt_abort_carried_quantizers(mod)
                     hook.post_forward(mod, None)
             except BaseException as exc:
                 if error is None:
