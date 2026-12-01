@@ -368,6 +368,8 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
                 )
                 model[-1].register_buffer("scale", model[-1].scale + 3, persistent=False)
             if failure_stage == "body":
+                del model[1].scale
+                model[1].scale = 2.0
                 raise failure
         assert error.value is failure
     finally:
@@ -621,9 +623,10 @@ def test_weight_access_mixed_quantizer_buffer_keeps_default_export_path(writebac
         assert model.weight is resident
 
 
-def test_weight_access_refuses_recursive_onload_over_active_child():
+@pytest.mark.parametrize("with_sibling", [False, True])
+def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling):
     owner = nn.Linear(4, 4, bias=False)
-    parent = nn.Sequential(owner, nn.Linear(4, 4, bias=False))
+    parent = nn.Sequential(owner, *([nn.Linear(4, 4, bias=False)] if with_sibling else []))
     model = nn.Sequential(parent)
     backing = dict(parent.state_dict())
     add_hook_to_module(
@@ -649,5 +652,74 @@ def test_weight_access_refuses_recursive_onload_over_active_child():
             pass
         assert owner.weight is original
         torch.testing.assert_close(owner.weight, expected)
-        assert parent[1].weight.is_meta
+        if with_sibling:
+            assert parent[1].weight.is_meta
     assert owner.weight.is_meta
+
+
+def test_cpu_weight_access_preserves_quantizer_storage_rebindings():
+    owner = nn.Linear(4, 4, bias=False)
+    mtq.replace_quant_module(owner)
+    quantizer = owner.input_quantizer
+    quantizer.pre_quant_scale = torch.ones(4)
+    quantizer._calibrator._calib_amax = torch.tensor(2.0)
+    cpu_offload(owner, execution_device="cpu")
+    with enable_weight_access_and_writeback(owner, owner):
+        quantizer.pre_quant_scale = torch.full((4,), 3.0)
+        quantizer._calibrator._calib_amax.data = torch.tensor(4.0)
+    torch.testing.assert_close(quantizer.pre_quant_scale, torch.full((4,), 3.0))
+    torch.testing.assert_close(quantizer._calibrator._calib_amax, torch.tensor(4.0))
+
+
+def test_nested_weight_access_refuses_a_partly_suspended_hook_chain():
+    owner = nn.Linear(4, 4, bias=False)
+    original = owner.weight.detach().double().clone()
+    maps = [{"weight": original.clone()} for _ in range(2)]
+    hooks = [AlignDevicesHook(execution_device="cpu", offload=True, weights_map=m) for m in maps]
+    for hook in hooks:
+        add_hook_to_module(owner, hook, append=True)
+    with (
+        pytest.raises(RuntimeError, match="caller failed"),
+        enable_weight_access_and_writeback(owner, owner),
+        torch.no_grad(),
+    ):
+        owner.weight.add_(7)
+        staged = owner.weight
+        with (
+            pytest.raises(ValueError, match="active offload hook"),
+            enable_weight_access_and_writeback(owner, owner),
+        ):
+            pytest.fail("A second hook entered an active owner's window")
+        assert owner.weight is staged
+        raise RuntimeError("caller failed")
+    assert all(hook.offload for hook in hooks)
+    assert owner.weight.is_meta
+    for mapping in maps:
+        torch.testing.assert_close(mapping["weight"], original)
+
+
+def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path):
+    # Transformers is optional for the Accelerate-only tests in this module.
+    transformers = pytest.importorskip("transformers")
+    from modelopt.torch.export import export_hf_checkpoint
+
+    model = transformers.LlamaForCausalLM(
+        transformers.LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    )
+    inputs = torch.tensor([[1, 2, 3, 4]])
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(inputs))
+    expected = model(inputs).logits.detach()
+    cpu_offload(model, execution_device="cpu", offload_buffers=True)
+    hooks = {owner: owner._hf_hook for owner in model.modules() if hasattr(owner, "_hf_hook")}
+    with enable_weight_access_and_writeback(model, model):
+        with pytest.raises(NotImplementedError, match="offload"):
+            export_hf_checkpoint(model, export_dir=tmp_path / "export")
+        assert all(owner._hf_hook is hook for owner, hook in hooks.items())
+    torch.testing.assert_close(model(inputs).logits, expected)

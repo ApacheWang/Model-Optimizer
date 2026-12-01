@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
+from accelerate.hooks import SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
 from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
@@ -59,15 +60,14 @@ def _resident_weights_map(weights_map):
     return weights_map
 
 
-def _managed_tensors(module, include_buffers=True, recurse=False):
+def _managed_tensors(module, recurse=False):
     """Inspect persistence at each registering owner, without Accelerate 1.6's set mutation."""
     yield from module.named_parameters(recurse=recurse, remove_duplicate=False)
-    if include_buffers:
-        for name, tensor in module.named_buffers(recurse=recurse, remove_duplicate=False):
-            path, _, local_name = name.rpartition(".")
-            owner = module.get_submodule(path)
-            if local_name not in owner._non_persistent_buffers_set:
-                yield name, tensor
+    for name, tensor in module.named_buffers(recurse=recurse, remove_duplicate=False):
+        path, _, local_name = name.rpartition(".")
+        owner = module.get_submodule(path)
+        if local_name not in owner._non_persistent_buffers_set:
+            yield name, tensor
 
 
 def _needs_materialize(module, hook):
@@ -215,7 +215,8 @@ def _carry_quantizers_with_offload(hook):
                 if tensor.device.type == "cpu":
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
-                    onloaded[key] = (tensor, master, tensor._version, registry)
+                    if tensor.device != master.device:
+                        onloaded[key] = (tensor, master, tensor._version, registry)
         return result
 
     def carrying_post_forward(module, output):
@@ -275,11 +276,19 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
     for mod in module.modules():
         if not hasattr(mod, "_hf_hook"):
             continue
-        hook = _get_offload_hook(mod._hf_hook) or _get_offload_hook(
-            mod._hf_hook, include_suspended=True
-        )
-        if hook is None:
+        pending = [mod._hf_hook]
+        hooks = []
+        while pending:
+            candidate = pending.pop()
+            if isinstance(candidate, SequentialHook):
+                pending.extend(reversed(candidate.hooks))
+            elif (hook := _get_offload_hook(candidate, include_suspended=True)) is not None:
+                hooks.append(hook)
+        if not hooks:
             continue
+        if len(hooks) > 1 and any(not hook.offload for hook in hooks):
+            raise ValueError("Weight access overlaps an active offload hook in this owner's chain")
+        hook = next((hook for hook in hooks if hook.offload), hooks[0])
         needs_materialize = _needs_materialize(mod, hook)
         materialized.append((mod, hook, needs_materialize))
 
@@ -290,8 +299,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
 
     suspended = {mod for mod, hook, _ in materialized if not hook.offload}
     if suspended:
-        for mod, hook, needs_materialize in materialized:
-            if hook.offload and hook.place_submodules and needs_materialize:
+        for mod, hook, _ in materialized:
+            if hook.offload and hook.place_submodules:
                 if any(child in suspended for child in mod.modules()):
                     raise ValueError("Recursive offload onload would replace an active descendant")
 
@@ -359,6 +368,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         ) in registrations:
             # Bypass custom setters while restoring the original registry and its metadata.
             for target, values in ((registry, parameters), (buffer_registry, buffers)):
+                for name in values:
+                    mod.__dict__.pop(name, None)
                 if isinstance(target, OrderedDict):
                     OrderedDict.clear(target)
                     for name, value in values.items():
