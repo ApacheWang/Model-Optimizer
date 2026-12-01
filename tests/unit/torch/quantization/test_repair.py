@@ -85,9 +85,7 @@ def test_iq_fields_finalize_and_reload(name, width, tmp_path):
     enable_weight_cache(model)
     try:
         fields = policy.prepare(model)
-        captured = quantizer._local_repair_properties
-        assert set(TensorQuantizer._repair_required_properties) <= captured.keys()
-        assert captured.keys() <= set(TensorQuantizer._repair_overlay_properties)
+        assert quantizer._local_repair_open
         assert torch.equal(model.weight_quantizer._local_repair_state.native_payload(), original)
         torch.testing.assert_close(model(x), before, rtol=0, atol=0)
         assert {id(parameter) for parameter in model.parameters()} == parameters
@@ -110,18 +108,13 @@ def test_iq_fields_finalize_and_reload(name, width, tmp_path):
             torch.testing.assert_close(
                 changed, torch.nn.functional.linear(x, decoded[:, :width]), rtol=0, atol=0
             )
-        checkpoint = io.BytesIO()
-        mto.save(model, checkpoint)
-        checkpoint.seek(0)
-        active_restored = mto.restore(nn.Linear(width, 4, bias=False), checkpoint)
-        torch.testing.assert_close(active_restored(x), before, rtol=0, atol=0)
-        assert not hasattr(active_restored.weight_quantizer, "_local_repair_state")
-        assert "_fake_quantize" not in active_restored.weight_quantizer.__dict__
+        with pytest.raises(RuntimeError, match=r"Close.*repair"):
+            mto.save(model, io.BytesIO())
         policy.finalize_()
     finally:
         policy.close()
         disable_weight_cache(model)
-    assert all(not hasattr(q, "_local_repair_properties") for q in model.modules())
+    assert all(not hasattr(q, "_local_repair_open") for q in model.modules())
     payload = pinned_packed_weight(model.weight_quantizer, name)
     global_scale, local, _ = decode_scale_fields(original, fmt)
     assert torch.equal(replace_scale_fields(payload, fmt, global_scale, local), original)
@@ -165,7 +158,7 @@ def test_iq_policy_refuses_aliases_and_restores_on_failure():
     assert model[0].weight.requires_grad
     assert not hasattr(quantizer, "_local_repair_state")
     assert not hasattr(quantizer, "_local_repair_active")
-    assert not hasattr(quantizer, "_local_repair_properties")
+    assert not hasattr(quantizer, "_local_repair_open")
     assert quantizer._fake_quantize == original_forward
     torch.testing.assert_close(model(x), baseline, rtol=0, atol=0)
 
@@ -196,7 +189,7 @@ def test_iq_policy_refuses_aliases_and_restores_on_failure():
     assert {name: parameter.requires_grad for name, parameter in model.named_parameters()} == flags
     assert quantizer._if_calib
     assert (quantizer.axis, quantizer.block_sizes, quantizer._calibrator._axis) == layout
-    assert not hasattr(quantizer, "_local_repair_properties")
+    assert not hasattr(quantizer, "_local_repair_open")
     assert quantizer._fake_quantize == original_forward
     assert {
         name: ("allow_real_quant_gemm" in module.__dict__, module.allow_real_quant_gemm)
@@ -545,24 +538,25 @@ def test_iq_policy_restores_first_flags_of_shared_frozen_modules(separate_polici
             units[1](torch.randn(1, 256)).sum().backward()
             assert shared.weight.grad is None and shared.bias.grad is None
             assert shared.weight_quantizer._calibrator.compute_amax() is None
-        checkpoint = io.BytesIO()
-        mto.save(units, checkpoint)
-        checkpoint.seek(0)
-        restored_shared = nn.Linear(2, 2)
-        skeleton = nn.ModuleList(
-            [nn.Sequential(nn.Linear(256, 2), restored_shared) for _ in range(2)]
-        )
-        restored = mto.restore(skeleton, checkpoint)
-        assert restored_shared.weight_quantizer._if_calib
-        restored[0](torch.randn(1, 256))
-        assert restored_shared.weight_quantizer._calibrator.compute_amax() is not None
+        assert shared.weight_quantizer._local_repair_open
+        with pytest.raises(RuntimeError, match=r"Close.*repair"):
+            mto.save(units, io.BytesIO())
     finally:
         for policy in policies:
             policy.close()
     assert all(parameter.requires_grad == flag for parameter, flag in flags.items())
     assert shared.weight_quantizer._if_calib
     assert shared.allow_real_quant_gemm
-    assert all(not hasattr(q, "_local_repair_properties") for q in units.modules())
+    assert all(not hasattr(q, "_local_repair_open") for q in units.modules())
+    checkpoint = io.BytesIO()
+    mto.save(units, checkpoint)
+    checkpoint.seek(0)
+    restored_shared = nn.Linear(2, 2)
+    skeleton = nn.ModuleList([nn.Sequential(nn.Linear(256, 2), restored_shared) for _ in range(2)])
+    restored = mto.restore(skeleton, checkpoint)
+    assert restored_shared.weight_quantizer._if_calib
+    restored[0](torch.randn(1, 256))
+    assert restored_shared.weight_quantizer._calibrator.compute_amax() is not None
 
 
 def test_iq_policy_resident_nonoffload_hook_needs_no_optional_offload_plugin(monkeypatch):
@@ -626,34 +620,25 @@ def test_iq_prepare_close_preserves_unconsumed_layout(width, block_size, preexis
     ]
     if not preexisting_layout:
         assert layouts == [(None, {-1: block_size}, None)] * 2
-    original_metadata = copy.deepcopy(mto.modelopt_state(model))
     original_weights = copy.deepcopy(model.state_dict())
     policy = IQRepairPolicy()
     try:
         policy.prepare(model)
-        model[0].weight_quantizer._local_repair_properties.update(
-            {"_num_bits": 8, "_unexpected_repair_property": True}
-        )
-        checkpoint = io.BytesIO()
-        mto.save(model, checkpoint)
-        checkpoint.seek(0)
-        restored = mto.restore(
-            nn.Sequential(nn.Linear(width, 2, bias=False), nn.Linear(2, 2, bias=False)), checkpoint
-        )
-        assert mto.modelopt_state(restored) == original_metadata
-        torch.testing.assert_close(restored.state_dict(), original_weights, rtol=0, atol=0)
+        assert all(layer.weight_quantizer._local_repair_open for layer in model)
+        with pytest.raises(RuntimeError, match=r"Close.*repair"):
+            mto.save(model, io.BytesIO())
         model(x)
-        checkpoint = io.BytesIO()
-        mto.save(model, checkpoint)
-        checkpoint.seek(0)
-        restored = mto.restore(
-            nn.Sequential(nn.Linear(width, 2, bias=False), nn.Linear(2, 2, bias=False)), checkpoint
-        )
-        for layer, layout in zip(restored, layouts, strict=True):
-            quantizer = layer.weight_quantizer
-            assert (quantizer.axis, quantizer.block_sizes, quantizer._calibrator._axis) == layout
+        with pytest.raises(RuntimeError, match=r"Close.*repair"):
+            mto.save(model, io.BytesIO())
     finally:
         policy.close()
+    checkpoint = io.BytesIO()
+    mto.save(model, checkpoint)
+    checkpoint.seek(0)
+    restored = mto.restore(
+        nn.Sequential(nn.Linear(width, 2, bias=False), nn.Linear(2, 2, bias=False)), checkpoint
+    )
+    torch.testing.assert_close(restored.state_dict(), original_weights, rtol=0, atol=0)
     for layer, sibling_layer, layout in zip(model, sibling, layouts, strict=True):
         quantizer = layer.weight_quantizer
         assert (quantizer.axis, quantizer.block_sizes, quantizer._calibrator._axis) == layout
@@ -767,7 +752,7 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
     assert not hasattr(model[2].weight_quantizer, "_local_repair_state")
 
 
-@pytest.mark.parametrize("stage", ["publication", "owner", "weights"])
+@pytest.mark.parametrize("stage", ["publication", "weights"])
 def test_iq_agreement_preserves_unprintable_local_failure(stage):
     class UnprintableError(RuntimeError):
         def __str__(self):
@@ -792,15 +777,11 @@ def test_iq_agreement_preserves_unprintable_local_failure(stage):
         if len(messages) == 1 and stage != "publication":
             raise peer_error
 
-    def undo():
-        if armed and stage == "owner":
-            raise failure
-
     @contextmanager
     def access(*, writeback, rollback):
         if armed and messages and stage == "weights":
             raise failure
-        yield undo
+        yield
         if armed and not messages and stage == "publication":
             raise failure
 
@@ -808,9 +789,8 @@ def test_iq_agreement_preserves_unprintable_local_failure(stage):
         policy.finalize_(weight_access=access, synchronize_error=agree)
     assert observed.value is (failure if stage == "publication" else peer_error)
     expected = {
-        "publication": [True, False, False],
-        "owner": [False, True],
-        "weights": [False, False, True],
+        "publication": [True, False],
+        "weights": [False, True],
     }
     assert all(message is None or (isinstance(message, str) and message) for message in messages)
     assert [message is not None for message in messages] == expected[stage]
@@ -822,7 +802,7 @@ def test_iq_agreement_preserves_unprintable_local_failure(stage):
     armed = False
     policy.finalize_(weight_access=access, synchronize_error=agree)
     assert not policy.adapters
-    assert not hasattr(model.weight_quantizer, "_local_repair_properties")
+    assert not hasattr(model.weight_quantizer, "_local_repair_open")
 
 
 def test_iq_finalization_refuses_a_changed_native_format():
