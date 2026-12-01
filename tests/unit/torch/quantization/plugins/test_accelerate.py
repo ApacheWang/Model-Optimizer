@@ -16,6 +16,7 @@
 import pickle
 from collections import UserDict
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
+from modelopt.torch.quantization.repair import plan_iq_repair
 from modelopt.torch.quantization.utils.core_utils import (
     _has_suspended_accelerate_offload,
     enable_weight_access_and_writeback,
