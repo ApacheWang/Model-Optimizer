@@ -52,6 +52,8 @@ Changelog
 
 **Backward Breaking Changes**
 
+- Accelerate weight-access windows now materialize offloaded descendants of composite modules, skip writeback after a body failure, and restore pre-window registrations and backing maps; callers restore in-place tensor edits from their own backups.
+
 **Deprecations**
 
 **Bug Fixes**
