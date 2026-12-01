@@ -15,6 +15,7 @@
 
 """Field-owner reductions and bounded native FSDP weight lifetimes for Bypass."""
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import partial
 
@@ -25,7 +26,9 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.utils._pytree import tree_map
 
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.repair import _agree_on_error
 from modelopt.torch.quantization.utils.core_utils import (
+    _fsdp2_rollback_weight_access_context,
     _get_enclosing_fsdp_module,
     enable_weight_access_and_writeback,
     module_name_maps,
@@ -132,11 +135,61 @@ class DistributedBypassRuntime:
         self.synchronize_error(error)
         return fields
 
+    @contextmanager
+    def weight_access(self, unit, *, writeback=True, rollback=False):
+        """Hold matched physical-owner windows across a composite publication."""
+        assert self.student is not None and self.names is not None
+        if not (writeback and rollback) or not any(
+            isinstance(module, FSDPModule) for module in self.student.modules()
+        ):
+            with enable_weight_access_and_writeback(
+                unit, self.student, self.names, writeback=writeback, rollback=rollback
+            ):
+                yield
+            return
+        owners, error = [], None
+        try:
+            owners = [
+                (
+                    self.names.module_to_name[id(module)],
+                    module,
+                    _get_enclosing_fsdp_module(module, self.student, self.names),
+                )
+                for module in unit.modules()
+                if any(parameter is not None for parameter in module._parameters.values())
+            ]
+        except BaseException as exc:
+            error = exc
+        error = _agree_on_error(error, self.synchronize_error)
+        if error is not None:
+            raise error
+        paths = [path for path, _, _ in owners]
+        if any(other != paths for other in self.gather_values(paths)):
+            raise ValueError("Bypass writeback owners differ across ranks")
+        with ExitStack() as stack:
+            for _, module, fsdp_owner in owners:
+                error = None
+                try:
+                    if fsdp_owner is not None:
+                        context = _fsdp2_rollback_weight_access_context(
+                            module, self.student, self.names, recurse=False
+                        )
+                    else:
+                        context = enable_weight_access_and_writeback(
+                            module, self.student, self.names, writeback=True, rollback=True
+                        )
+                    stack.enter_context(context)
+                except BaseException as exc:
+                    error = exc
+                # Agree before entering a different owner mesh; exit all opened scopes together.
+                error = _agree_on_error(error, self.synchronize_error)
+                if error is not None:
+                    raise error
+            yield
+
     def finalize_policy(self, unit, policy):
         policy.finalize_(
-            weight_access=partial(
-                enable_weight_access_and_writeback, unit, self.student, self.names
-            ),
+            weight_access=partial(self.weight_access, unit),
             synchronize_error=self.synchronize_error,
         )
 

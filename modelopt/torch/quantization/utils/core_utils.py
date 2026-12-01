@@ -828,7 +828,7 @@ def fsdp2_weight_access_and_writeback_context(
 
 
 @contextmanager
-def _fsdp2_rollback_weight_access_context(module, root_model, names):
+def _fsdp2_rollback_weight_access_context(module, root_model, names, *, recurse=True):
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
@@ -878,13 +878,13 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
     try:
         if _FSDP2_ACTIVE_PARAMS and any(
             _fsdp2_owns(active, parameter)
-            for parameter in module.parameters()
+            for parameter in module.parameters(recurse=recurse)
             for active in _FSDP2_ACTIVE_PARAMS
         ):
             raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
         # Recognize new registrations, including native full and post-forward views.
         owned = _fsdp2_owned_params(fsdp_module, refresh=True)
-        selected_modules = set(module.modules())
+        selected_modules = set(module.modules()) if recurse else {module}
         for group in groups:
             for parameter in group.fsdp_params:
                 info = parameter._module_info
@@ -906,7 +906,7 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             for parameter in _fsdp2_state_params(fsdp_parameter)
         }
         parameter_groups = {}
-        for name, parameter in module.named_parameters(remove_duplicate=False):
+        for name, parameter in module.named_parameters(recurse=recurse, remove_duplicate=False):
             if _fsdp2_owns(owned, parameter):
                 if id(parameter) not in parameter_names:
                     group = cached_groups[id(parameter)]
@@ -926,7 +926,9 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             if group.is_unsharded
             for parameter in group.fsdp_params
         }
-        if temporary and any(id(parameter) in temporary for parameter in module.parameters()):
+        if temporary and any(
+            id(parameter) in temporary for parameter in module.parameters(recurse=recurse)
+        ):
             raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
         # HSDP and TP axes can be interleaved in a native placement mesh.
         fsdp_dimensions = {}

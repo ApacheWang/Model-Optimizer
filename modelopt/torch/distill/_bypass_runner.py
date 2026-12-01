@@ -61,6 +61,10 @@ class _BypassRunner:
         self.names = module_name_maps(student)
 
     def _weight_access(self, name, *, writeback=True, rollback=False):
+        if self.runtime is not None and writeback:
+            return self.runtime.weight_access(
+                self.modules[name], writeback=writeback, rollback=rollback
+            )
         return enable_weight_access_and_writeback(
             self.modules[name], self.student, self.names, writeback=writeback, rollback=rollback
         )
