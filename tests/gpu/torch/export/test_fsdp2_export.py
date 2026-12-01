@@ -14,12 +14,14 @@
 # limitations under the License.
 import copy
 import json
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.utils import SmallQKVModel, ToyModel
 from _test_utils.torch.misc import minimum_sm
 from _test_utils.torch.quantization.tied_modules import (
@@ -37,6 +39,7 @@ from modelopt.torch.export.model_utils import TiedWeightMap
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _export_transformers_checkpoint,
+    export_hf_checkpoint,
     requantize_resmooth_fused_llm_layers,
 )
 from modelopt.torch.export.unified_export_hf_streaming import _export_fsdp2_checkpoint_streaming
@@ -47,6 +50,7 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     patch_fsdp_mp_dtypes,
 )
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 def _update_weight_test(rank, size):
@@ -504,3 +508,37 @@ def test_fsdp2_streaming_export_matches_reference(dist_workers, tmp_path, quant_
             quant_config=quant_config,
         )
     )
+
+
+def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir):
+    # Accelerate is optional; this worker is only launched after the guarded parent test.
+    from accelerate import cpu_offload
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)).cuda()
+    fully_shard(model[0])
+    set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+    cpu_offload(model[1], execution_device=torch.device("cuda", torch.cuda.current_device()))
+    with ExitStack() as stack:
+        if rank == 0:
+            stack.enter_context(enable_weight_access_and_writeback(model[1], model))
+        parameters = tuple(model.parameters())
+        refused = False
+        with bounded_collectives(5):
+            try:
+                export_hf_checkpoint(model, export_dir=tmp_dir)
+            except NotImplementedError as error:
+                refused = "weight-access windows" in str(error)
+        assert refused
+        assert all(
+            actual is original
+            for actual, original in zip(model.parameters(), parameters, strict=True)
+        )
+        assert not tmp_dir.exists()
+
+
+def test_fsdp_export_refuses_one_ranks_suspended_offload_before_mutation(
+    need_2_gpus, dist_workers, tmp_path
+):
+    pytest.importorskip("accelerate")
+    pytest.importorskip("transformers")
+    dist_workers.run(_one_rank_has_suspended_fsdp_offload_job, tmp_dir=tmp_path / "export")

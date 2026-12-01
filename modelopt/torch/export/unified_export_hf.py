@@ -2247,7 +2247,14 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
-    if _has_suspended_accelerate_offload(model):
+    suspended_offload = (
+        all_reduce(
+            "suspended accelerate offload", lambda: _has_suspended_accelerate_offload(model), any
+        )
+        if _fsdp2_sharded
+        else _has_suspended_accelerate_offload(model)
+    )
+    if suspended_offload:
         raise NotImplementedError(
             "Close active offload weight-access windows before exporting the model."
         )

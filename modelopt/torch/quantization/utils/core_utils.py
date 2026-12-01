@@ -1094,6 +1094,8 @@ def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False
 
 
 def _has_suspended_accelerate_offload(module):
+    if not isinstance(module, nn.Module):
+        return False
     hooks = [getattr(child, "_hf_hook", None) for child in module.modules()]
     while hooks:
         hook = hooks.pop()

@@ -631,7 +631,8 @@ def test_weight_access_mixed_quantizer_buffer_keeps_default_export_path(writebac
 
 
 @pytest.mark.parametrize("with_sibling", [False, True])
-def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling):
+@pytest.mark.parametrize("recursive", [False, True])
+def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling, recursive):
     owner = nn.Linear(4, 4, bias=False)
     parent = nn.Sequential(owner, *([nn.Linear(4, 4, bias=False)] if with_sibling else []))
     model = nn.Sequential(parent)
@@ -639,7 +640,7 @@ def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling):
     add_hook_to_module(
         parent,
         AlignDevicesHook(
-            execution_device="cpu", offload=True, place_submodules=True, weights_map=backing
+            execution_device="cpu", offload=True, place_submodules=recursive, weights_map=backing
         ),
     )
     add_hook_to_module(
@@ -652,6 +653,7 @@ def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling):
         owner.weight.add_(7)
         original = owner.weight
         expected = original.clone()
+        sibling = parent[1].weight if with_sibling else None
         with (
             pytest.raises(ValueError, match="active descendant"),
             enable_weight_access_and_writeback(model, model),
@@ -660,7 +662,8 @@ def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling):
         assert owner.weight is original
         torch.testing.assert_close(owner.weight, expected)
         if with_sibling:
-            assert parent[1].weight.is_meta
+            assert parent[1].weight is sibling
+            assert parent[1].weight.is_meta == recursive
     assert owner.weight.is_meta
 
 
@@ -729,15 +732,24 @@ def test_export_refuses_suspended_offload_without_detaching_hooks(tmp_path, part
 
 
 @pytest.mark.parametrize("writeback", [False, True])
-def test_weight_access_refuses_partly_resident_parameter_owner(writeback):
+@pytest.mark.parametrize("buffer_only", [False, True])
+def test_weight_access_refuses_partly_resident_owner(writeback, buffer_only):
     owner = nn.Linear(4, 4)
-    cpu_offload(owner, execution_device="cpu")
-    replacement = nn.Parameter(torch.full((4, 4), 7.0))
+    if buffer_only:
+        for name in ("weight", "bias"):
+            tensor = getattr(owner, name).detach()
+            delattr(owner, name)
+            owner.register_buffer(name, tensor)
+    cpu_offload(owner, execution_device="cpu", offload_buffers=buffer_only)
+    replacement = torch.full((4, 4), 7.0)
+    if not buffer_only:
+        replacement = nn.Parameter(replacement)
     owner.weight = replacement
     bias = owner.bias
+    model = nn.Sequential(owner)
     with (
         pytest.raises(ValueError),
-        enable_weight_access_and_writeback(nn.Sequential(owner), owner, writeback=writeback),
+        enable_weight_access_and_writeback(model, model, writeback=writeback),
     ):
         pytest.fail("Mixed placement entered native onload")
     assert owner.weight is replacement and owner.bias is bias
@@ -758,4 +770,27 @@ def test_nested_suspended_owner_does_not_require_writable_backing():
         parameter = owner.weight
         with offload_weight_access(owner):
             assert owner.weight is parameter
+    assert owner.weight.is_meta
+
+
+def test_failed_weight_access_preserves_unmanaged_lazy_initialization():
+    owner = nn.Linear(4, 4)
+    owner.lazy = nn.LazyLinear(4)
+    backing = {
+        name: tensor.detach().clone() for name, tensor in owner.named_parameters(recurse=False)
+    }
+    add_hook_to_module(
+        owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+    )
+    model = nn.Sequential(owner)
+    inputs = torch.ones(1, 4)
+    failure = RuntimeError("caller failed")
+    with pytest.raises(RuntimeError) as error, enable_weight_access_and_writeback(model, model):
+        expected = owner.lazy(inputs).detach().clone()
+        weight = owner.lazy.weight
+        raise failure
+    assert error.value is failure
+    assert owner.lazy.weight is weight
+    assert owner.lazy.weight.shape == (4, 4)
+    torch.testing.assert_close(owner.lazy(inputs), expected)
     assert owner.weight.is_meta

@@ -71,19 +71,13 @@ def _managed_tensors(module, recurse=False):
 
 
 def _needs_materialize(module, hook):
-    parameters = list(module.parameters(recurse=hook.place_submodules))
-    # Native pre_forward reloads every slot, including resident caller replacements.
-    if any(tensor.is_meta for tensor in parameters) and not all(
-        tensor.is_meta for tensor in parameters
-    ):
-        raise ValueError("Offload weight access cannot onload partly resident parameters")
-    return any(tensor.is_meta for tensor in parameters) or (
-        not parameters
-        and hook.offload_buffers
-        and any(
-            tensor.is_meta for _, tensor in _managed_tensors(module, recurse=hook.place_submodules)
-        )
-    )
+    tensors = list(module.parameters(recurse=hook.place_submodules))
+    if not tensors and hook.offload_buffers:
+        tensors = [tensor for _, tensor in _managed_tensors(module, recurse=hook.place_submodules)]
+    # Native pre_forward reloads every managed slot, including resident caller replacements.
+    if any(tensor.is_meta for tensor in tensors) and not all(tensor.is_meta for tensor in tensors):
+        raise ValueError("Offload weight access cannot onload partly resident tensors")
+    return any(tensor.is_meta for tensor in tensors)
 
 
 def _writeback_params_to_weights_map(module, align_hook, journal):
@@ -292,9 +286,7 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
             continue
         if len(hooks) > 1:
             raise ValueError("Weight access does not support multiple offload hooks on one owner")
-        hook = next((hook for hook in hooks if hook.offload), hooks[0])
-        needs_materialize = False
-        materialized.append((mod, hook, needs_materialize))
+        materialized.append((mod, hooks[0], False))
 
     for _, hook, _ in materialized:
         if writeback and hook.offload:
@@ -304,9 +296,9 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
     suspended = {mod for mod, hook, _ in materialized if not hook.offload}
     if suspended:
         for mod, hook, _ in materialized:
-            if hook.offload and hook.place_submodules:
+            if hook.offload and (hook.place_submodules or writeback):
                 if any(child in suspended for child in mod.modules()):
-                    raise ValueError("Recursive offload onload would replace an active descendant")
+                    raise ValueError("Offload access would replace or publish an active descendant")
 
     materialized = [
         (mod, hook, hook.offload and _needs_materialize(mod, hook)) for mod, hook, _ in materialized
@@ -333,7 +325,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         id(tensor): (tensor, tensor.data)
         for _, _, parameters, _, buffers, _, _ in registrations
         for tensor in chain(parameters.values(), buffers.values())
-        if tensor is not None
+        # Unmanaged lazy children may initialize in the body; replaying empty storage corrupts them.
+        if tensor is not None and not torch.nn.parameter.is_lazy(tensor)
     }
     ties = {
         id(hook.tied_params_map): (
