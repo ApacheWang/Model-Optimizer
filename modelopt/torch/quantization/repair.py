@@ -28,7 +28,11 @@ from torch.distributed.tensor import DTensor
 from .ggml.registry import IQ_FORMAT_REGISTRY
 from .nn import GroupedQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .repair_formats import IQScaleState
-from .utils.core_utils import _fsdp2_persistent_parameters, _weight_quantizer_owners
+from .utils.core_utils import (
+    _fsdp2_persistent_parameters,
+    _weight_quantizer_owners,
+    has_accelerate_offload,
+)
 
 __all__: list[str] = []
 
@@ -557,10 +561,25 @@ class IQRepairPolicy:
             for binding in states
         }
         backups = {}
+        offload_slots = {}
         native = {}
         error = None
         try:
             with access(writeback=True, rollback=True):
+                buffer_maps = {quantizer: [] for quantizer in originals}
+                for unit in self._units:
+                    if has_accelerate_offload(unit, include_suspended=True):
+                        # Optional offload integration; retain key presence, never tensor copies.
+                        from .plugins.accelerate import _offloaded_tensor_backings
+
+                        _offloaded_tensor_backings(unit, buffer_maps=buffer_maps)
+                for entries in buffer_maps.values():
+                    for mapping, prefix in entries:
+                        if id(mapping) not in offload_slots:
+                            offload_slots[id(mapping)] = mapping, set(mapping), set()
+                        offload_slots[id(mapping)][2].add(prefix)
+                buffer_maps.clear()
+
                 for binding, state in states.items():
                     _validate_quantizer(binding.quantizer)
                     if binding.quantizer.num_bits != state.name:
@@ -601,7 +620,7 @@ class IQRepairPolicy:
             return
         traceback.clear_frames(error.__traceback__)
         native.clear()
-        self._pending_rollback = backups, originals
+        self._pending_rollback = backups, originals, offload_slots
         try:
             self._restore_publication(access, synchronize_error)
         except BaseException as exc:
@@ -613,7 +632,7 @@ class IQRepairPolicy:
 
     def _restore_publication(self, access, synchronize_error):
         assert self._pending_rollback is not None
-        backups, originals = self._pending_rollback
+        backups, originals, offload_slots = self._pending_rollback
         rollback_error = None
         for quantizer, (buffers, nonpersistent, cache, pre_scale, rotate, _) in originals.items():
             # Owner recovery can mutate live registrations before another transient failure.
@@ -645,6 +664,12 @@ class IQRepairPolicy:
                             weight.copy_(backups[binding])
                         finally:
                             del weight
+                # A successful first publication may have added pin/source keys. Removing
+                # their registrations alone does not remove those resident backing slots.
+                for mapping, original_keys, prefixes in offload_slots.values():
+                    for key in set(mapping) - original_keys:
+                        if any(key.startswith(prefix) for prefix in prefixes):
+                            del mapping[key]
             except BaseException as exc:
                 rollback_error = exc
                 traceback.clear_frames(exc.__traceback__)
@@ -655,6 +680,7 @@ class IQRepairPolicy:
         # Retain snapshots across failed recoveries, release only after every rank recovers.
         backups.clear()
         originals.clear()
+        offload_slots.clear()
         self._pending_rollback = None
 
     def close(self):

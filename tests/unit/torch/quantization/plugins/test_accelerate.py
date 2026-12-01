@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import pickle
+import sys
 from collections import UserDict
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
@@ -1173,7 +1174,13 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
     [
         (mode, stage)
         for mode in ("cpu_offload", "disk_offload")
-        for stage in ("local_writeback", "peer", "peer_recovery_cleanup")
+        for stage in (
+            "local_writeback",
+            "peer",
+            "peer_recovery_cleanup",
+            "peer_unpinned",
+            "success_unpinned",
+        )
     ],
 )
 def test_iq_finalize_writeback_failure_restores_state_for_retry(
@@ -1196,10 +1203,14 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
     for owner in model:
         quantizer = owner.weight_quantizer
         quantizer.pre_quant_scale = torch.linspace(0.5, 1.5, 256)
-        source = owner.weight * quantizer.pre_quant_scale
-        pin_packed_weight(
-            quantizer, "iq1_m", GGML_FORMAT_REGISTRY["iq1_m"].pack(source, quantizer), source=source
-        )
+        if not failure_stage.endswith("unpinned"):
+            source = owner.weight * quantizer.pre_quant_scale
+            pin_packed_weight(
+                quantizer,
+                "iq1_m",
+                GGML_FORMAT_REGISTRY["iq1_m"].pack(source, quantizer),
+                source=source,
+            )
     original = {name: value.detach().clone() for name, value in model.state_dict().items()}
     if offload_mode == "cpu_offload":
         # Native CPU onload casts these master weights back to FP32, preventing aliases from
@@ -1237,8 +1248,11 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             armed = False
             raise failure
 
+    agreements = []
+
     def synchronize_error(error):
         nonlocal armed
+        agreements.append(error)
         if armed and failure_stage.startswith("peer"):
             armed = False
             raise failure
@@ -1279,6 +1293,21 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             )
             for owner in model
         }
+        if failure_stage == "success_unpinned":
+            policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
+            assert policy._pending_rollback is None
+            with offload_weight_access(model, writeback=False):
+                for owner, payload in zip(model, native, strict=True):
+                    torch.testing.assert_close(
+                        pinned_packed_weight(owner.weight_quantizer, "iq1_m"),
+                        payload,
+                        rtol=0,
+                        atol=0,
+                    )
+            assert any(
+                "_ggml_pinned_iq1_m" in key for key in getattr(dataset, "state_dict", dataset)
+            )
+            return
         monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_partial_recovery)
         handle = model[0].register_state_dict_post_hook(fail_writeback)
         try:
@@ -1288,6 +1317,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
         finally:
             handle.remove()
         if failure_stage == "peer_recovery_cleanup":
+            assert agreements[-1] is not None
             assert not recovery_fault_armed
             assert policy._pending_rollback is not None
             for quantizer, (buffers, nonpersistent, placement) in registrations.items():
@@ -1314,7 +1344,13 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                     torch.testing.assert_close(state[name], value, rtol=0, atol=0)
             for owner, output in zip(model, expected, strict=True):
                 torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
-        policy.finalize_(weight_access=weight_access)
+        if failure_stage == "peer_unpinned":
+            assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
+            policy.close()
+            assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
+            return
+        policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
+        assert agreements[-1] is None
         if failure_stage == "peer_recovery_cleanup":
             assert checked_originals
             assert policy._pending_rollback is None
@@ -1329,4 +1365,10 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
         assert all(not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
         assert all(parameter.requires_grad for parameter in model.parameters())
     finally:
-        policy.close()
+        primary = sys.exception()
+        try:
+            policy.close()
+        except BaseException as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f"Policy close also failed: {cleanup!r}")
