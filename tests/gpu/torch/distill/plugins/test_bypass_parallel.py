@@ -1301,7 +1301,7 @@ def _nested_writer_read_worker(rank, size):
     model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
     fully_shard(model[1], mesh=mesh)
     fully_shard(model, mesh=mesh)
-    with torch.no_grad(), enable_weight_access_and_writeback(model[1], model):
+    with torch.no_grad(), enable_weight_access_and_writeback(model[1], model, rollback=True):
         staged = model[1].weight
         staged.fill_(3)
         with (
