@@ -45,7 +45,7 @@ except ImportError as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
 
-def _native_packed_tp_worker(rank, size, format_name, style):
+def _native_packed_tp_worker(rank, size, format_name, style, device_type):
     # The native HF TP interface is optional and requires Transformers 5.23.
     from modelopt.torch.distill.plugins.transformers.parallel import (
         apply_hf_tensor_parallelism,
@@ -53,12 +53,16 @@ def _native_packed_tp_worker(rank, size, format_name, style):
         validate_hf_tensor_parallelism,
     )
 
-    assert size == 2
-    mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("tp",))
+    assert size == (4 if device_type == "cuda" else 2)
+    if device_type == "cuda":
+        torch.cuda.set_device(rank)
+    device = torch.device(device_type)
+    dtype = torch.bfloat16 if device_type == "cuda" else torch.float32
+    mesh = init_device_mesh(device_type, (size,), mesh_dim_names=("tp",))
     context = torch_mesh_context(mesh)
     torch.manual_seed(73)
     model = mtq.quantize(
-        torch.nn.Sequential(torch.nn.Linear(256, 16, bias=False)),
+        torch.nn.Sequential(torch.nn.Linear(256, 16, bias=False, device=device, dtype=dtype)),
         {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None},
     )
     layer = model[0]
@@ -114,7 +118,9 @@ def _native_packed_tp_worker(rank, size, format_name, style):
     assert torch.equal(quantizer._native_weight_codes.flatten(), expected_codes.flatten())
     torch.testing.assert_close(quantizer(local), expected_weight, rtol=0, atol=0)
 
-    inputs = torch.randn(3, expected_weight.shape[1], requires_grad=True)
+    inputs = torch.randn(
+        3, expected_weight.shape[1], device=device, dtype=dtype, requires_grad=True
+    )
     reference_inputs = inputs.detach().clone().requires_grad_()
     projection = F.linear(inputs, quantizer(local))
     reference_projection = F.linear(reference_inputs, expected_weight)
@@ -124,7 +130,7 @@ def _native_packed_tp_worker(rank, size, format_name, style):
     reference_projection.backward(cotangent)
     torch.testing.assert_close(inputs.grad, reference_inputs.grad, rtol=0, atol=0)
 
-    dense_inputs = torch.randn(3, 256, requires_grad=True)
+    dense_inputs = torch.randn(3, 256, device=device, dtype=dtype, requires_grad=True)
     dense_output = F.linear(dense_inputs, decoded)
     dense_cotangent = torch.randn_like(dense_output)
     dense_output.backward(dense_cotangent)
@@ -147,28 +153,38 @@ def _native_packed_tp_worker(rank, size, format_name, style):
         dense_cotangent.narrow(1, rank * width, width) if dim == 0 else dense_cotangent
     )
     # Only rowwise forward and colwise input backward reorder sums across ranks.
-    tolerance = {"rtol": 1e-5, "atol": 1e-6}
+    tolerance = (
+        {"rtol": 0.015, "atol": 0.02} if dtype == torch.bfloat16 else {"rtol": 1e-5, "atol": 1e-6}
+    )
     exact = {"rtol": 0, "atol": 0}
-    torch.testing.assert_close(actual, expected, **(exact if dim == 0 else tolerance))
+    torch.testing.assert_close(
+        actual, expected, **(exact if dim == 0 and device_type == "cpu" else tolerance)
+    )
     actual.backward(output_cotangent)
     expected_grad = (
         dense_inputs.grad if dim == 0 else dense_inputs.grad.narrow(1, rank * width, width)
     )
     torch.testing.assert_close(
-        model_inputs.grad, expected_grad, **(tolerance if dim == 0 else exact)
+        model_inputs.grad,
+        expected_grad,
+        **(tolerance if dim == 0 or device_type == "cuda" else exact),
     )
     assert layer.weight.grad is None
     assert get_pinned_native_weight(quantizer, layer.weight.to_local()) is not None
     assert torch.equal(quantizer._native_weight_codes.flatten(), expected_codes.flatten())
 
 
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
 @pytest.mark.parametrize("format_name", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("style", ["colwise", "rowwise"])
 @pytest.mark.timeout(180)
 def test_native_packed_tp_preserves_codes_projection_and_input_vjp(
-    bypass_cpu_workers, format_name, style
+    request, format_name, style, device_type
 ):
-    bypass_cpu_workers.run(_native_packed_tp_worker, format_name, style)
+    workers = request.getfixturevalue(
+        "native_workers" if device_type == "cuda" else "bypass_cpu_workers"
+    )
+    workers.run(_native_packed_tp_worker, format_name, style, device_type)
 
 
 @pytest.mark.parametrize("format_name", ["iq", "fp8", "nvfp4"])
