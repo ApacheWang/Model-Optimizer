@@ -53,6 +53,8 @@ Changelog
 
 **Backward Breaking Changes**
 
+- Accelerate weight-access windows now materialize offloaded descendants of composite modules, skip writeback after a body failure, and restore pre-window registrations and backing maps; callers restore in-place or already-published values from their own backups. Writable windows require supported resident backing maps; use a plain ``dict`` or Accelerate's CPU-backed loader instead of custom mappings (read-only windows still accept them).
+
 **Deprecations**
 
 **Bug Fixes**
