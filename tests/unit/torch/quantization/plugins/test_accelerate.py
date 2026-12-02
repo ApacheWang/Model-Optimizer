@@ -1181,6 +1181,10 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
             "peer_unpinned",
             "success_unpinned",
         )
+    ]
+    + [
+        ("cpu_offload", "peer_parent_unpinned"),
+        ("cpu_offload", "success_parent_unpinned"),
     ],
 )
 def test_iq_finalize_writeback_failure_restores_state_for_retry(
@@ -1211,6 +1215,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                 GGML_FORMAT_REGISTRY["iq1_m"].pack(source, quantizer),
                 source=source,
             )
+    parent_owner = "parent" in failure_stage
     original = {name: value.detach().clone() for name, value in model.state_dict().items()}
     if offload_mode == "cpu_offload":
         # Native CPU onload casts these master weights back to FP32, preventing aliases from
@@ -1219,12 +1224,24 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             name: value.double() if value.is_floating_point() else value.clone()
             for name, value in original.items()
         }
-        cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=masters)
+        if parent_owner:
+            add_hook_to_module(
+                model,
+                AlignDevicesHook(
+                    execution_device="cpu",
+                    offload=True,
+                    offload_buffers=True,
+                    weights_map=masters,
+                    place_submodules=True,
+                ),
+            )
+        else:
+            cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=masters)
     else:
         disk_offload(model, tmp_path / "offload", execution_device="cpu", offload_buffers=True)
-    dataset = model[0]._hf_hook.weights_map.dataset
+    dataset = model._hf_hook.weights_map if parent_owner else model[0]._hf_hook.weights_map.dataset
     policy = IQRepairPolicy()
-    plan = plan_iq_repair([model])
+    plan = plan_iq_repair(list(model) if parent_owner else [model], root_model=model)
 
     window = 0
     checked_originals = False
@@ -1277,12 +1294,17 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
 
     try:
         with offload_weight_access(model, writeback=False):
-            fields = policy.prepare_plan(plan, 0)
+            fields = [
+                field
+                for index in range(len(plan.units))
+                for field in policy.prepare_plan(plan, index)
+            ]
         with torch.no_grad():
             for field in fields:
                 field.add_(0.25)
         inputs = torch.randn(3, 256)
-        expected = [owner(inputs).detach() for owner in model]
+        with offload_weight_access(model, writeback=False):
+            expected = [owner(inputs).detach() for owner in model]
         native = [owner.weight_quantizer._local_repair_state.native_payload() for owner in model]
         devices = {name: value.device for name, value in model.state_dict().items()}
         registrations = {
@@ -1293,7 +1315,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
             )
             for owner in model
         }
-        if failure_stage == "success_unpinned":
+        if failure_stage.startswith("success"):
             policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
             assert policy._pending_rollback is None
             with offload_weight_access(model, writeback=False):
@@ -1332,7 +1354,11 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                 policy.close()
         else:
             assert {name: value.device for name, value in model.state_dict().items()} == devices
-            assert all(owner._hf_hook.offload for owner in model)
+            assert (
+                model._hf_hook.offload
+                if parent_owner
+                else all(owner._hf_hook.offload for owner in model)
+            )
             assert all(hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
             assert all(owner.weight_quantizer._enable_pre_quant_scale for owner in model)
             for name, value in original.items():
@@ -1344,7 +1370,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                     torch.testing.assert_close(state[name], value, rtol=0, atol=0)
             for owner, output in zip(model, expected, strict=True):
                 torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
-        if failure_stage == "peer_unpinned":
+        if failure_stage in ("peer_unpinned", "peer_parent_unpinned"):
             assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
             policy.close()
             assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
@@ -1359,8 +1385,9 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                 torch.testing.assert_close(
                     pinned_packed_weight(owner.weight_quantizer, "iq1_m"), payload, rtol=0, atol=0
                 )
-        for owner, output in zip(model, expected, strict=True):
-            torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
+        with offload_weight_access(model, writeback=False):
+            for owner, output in zip(model, expected, strict=True):
+                torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
         assert all(not owner.weight_quantizer._enable_pre_quant_scale for owner in model)
         assert all(not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
         assert all(parameter.requires_grad for parameter in model.parameters())

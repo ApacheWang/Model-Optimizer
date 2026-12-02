@@ -54,6 +54,7 @@ class IQRepairPlan:
     parameter_flags: tuple[tuple[tuple[nn.Module, str, nn.Parameter, bool], ...], ...]
     calibration_flags: dict[TensorQuantizer, bool]
     gemm_flags: dict[nn.Module, tuple[bool, bool]]
+    roots: tuple[nn.Module, ...]
     _layouts: dict = field(default_factory=dict, repr=False, compare=False)
     _users: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -323,6 +324,7 @@ def plan_iq_repair(units, *, root_model=None):
     """Plan units against every owner in the fixed logical ``root_model``.
 
     Native access may rematerialize views; callers must not change logical ownership.
+    Include offload ancestors in ``root_model`` when access publishes their backing maps.
     """
     units = tuple(units)
     plans, seen_quantizers = [], set()
@@ -379,7 +381,7 @@ def plan_iq_repair(units, *, root_model=None):
         for module in unit.modules()
         if hasattr(module, "allow_real_quant_gemm")
     }
-    return IQRepairPlan(units, tuple(plans), tuple(flags), calibration_flags, gemm_flags)
+    return IQRepairPlan(units, tuple(plans), tuple(flags), calibration_flags, gemm_flags, roots)
 
 
 def _repair_fake_quantize(quantizer, inputs):
@@ -567,7 +569,10 @@ class IQRepairPolicy:
         try:
             with access(writeback=True, rollback=True):
                 buffer_maps = {quantizer: [] for quantizer in originals}
-                for unit in self._units:
+                roots = dict.fromkeys(
+                    root for plan in self._resources.values() for root in plan.roots
+                )
+                for unit in roots:
                     if has_accelerate_offload(unit, include_suspended=True):
                         # Optional offload integration; retain key presence, never tensor copies.
                         from .plugins.accelerate import _offloaded_tensor_backings
