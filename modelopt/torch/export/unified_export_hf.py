@@ -1402,6 +1402,14 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    suspended = [
+        name for name, comp in module_components.items() if _has_suspended_accelerate_offload(comp)
+    ]
+    if suspended:
+        raise NotImplementedError(
+            "Close offload weight-access windows before exporting diffusion components: "
+            + ", ".join(suspended)
+        )
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
