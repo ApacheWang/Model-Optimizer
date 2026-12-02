@@ -1318,6 +1318,10 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
         if failure_stage.startswith("success"):
             policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
             assert policy._pending_rollback is None
+            assert all(
+                not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model
+            )
+            assert all(parameter.requires_grad for parameter in model.parameters())
             with offload_weight_access(model, writeback=False):
                 for owner, payload in zip(model, native, strict=True):
                     torch.testing.assert_close(
@@ -1326,6 +1330,10 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                         rtol=0,
                         atol=0,
                     )
+                    decoded = GGML_FORMAT_REGISTRY["iq1_m"].dequantize(
+                        payload, torch.tensor(owner.weight.shape), dtype=owner.weight.dtype
+                    )
+                    torch.testing.assert_close(owner.weight, decoded, rtol=0, atol=0)
             assert any(
                 "_ggml_pinned_iq1_m" in key for key in getattr(dataset, "state_dict", dataset)
             )
